@@ -93,27 +93,35 @@ int main() {
     std::printf("dpbusd:        %10ld trials OK (incl. 0x00/0x01/0x7F/0x80/0xFE/0xFF edge bytes)\n", kTrialsDp);
 
     // ---- vgf2p8affineqb emulation vs scalar reference ---------------------
+    // The real GFNI intrinsic takes the addend as an imm8 (broadcast to all
+    // bytes), and GCC requires it to be a constant — so the test alternates
+    // between two constant addends: 0 (all 11 upstream call sites pass 0) and
+    // 0x5A (arbitrary). That keeps this test compiling on the default
+    // gracemont path too, where it checks REAL hardware against the same
+    // scalar references.
     for (long t = 0; t < kTrialsGf; ++t) {
-        uint8_t xb[32], Ab[32], bbb[32];
+        uint8_t xb[32], Ab[32];
         for (int i = 0; i < 32; ++i) {
             if ((t & 0x3F) == 0) {
                 xb[i] = edge_byte(static_cast<uint64_t>(i) + t * 5);
-                bbb[i] = edge_byte(static_cast<uint64_t>(i) + t);
             } else {
                 xb[i] = static_cast<uint8_t>(next_rand(s));
-                bbb[i] = static_cast<uint8_t>(next_rand(s));
             }
             Ab[i] = static_cast<uint8_t>(next_rand(s));
         }
+        const uint8_t imm = (t & 1) ? 0x5Au : 0x00u;
         const __m256i x = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(xb));
         const __m256i A = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(Ab));
-        const __m256i bb = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(bbb));
         uint8_t got[32];
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(got), _mm256_gf2p8affine_epi64_epi8(x, A, bb));
+        if (imm) {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(got), _mm256_gf2p8affine_epi64_epi8(x, A, 0x5A));
+        } else {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(got), _mm256_gf2p8affine_epi64_epi8(x, A, 0));
+        }
         for (int q = 0; q < 4; ++q) {
             const uint8_t* Aq = Ab + q * 8;
             for (int i = 0; i < 8; ++i) {
-                const uint8_t ref = gfni_ref_byte(xb[q * 8 + i], Aq, bbb[q * 8 + i]);
+                const uint8_t ref = gfni_ref_byte(xb[q * 8 + i], Aq, imm);
                 if (got[q * 8 + i] != ref) {
                     std::printf("MISMATCH gfni trial %ld q %d byte %d: got %02x want %02x\n",
                                 t, q, i, got[q * 8 + i], ref);

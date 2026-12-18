@@ -74,12 +74,18 @@ target_include_directories(exp5b_qsa_kv_splice PRIVATE src)
 target_compile_options(exp5b_qsa_kv_splice PRIVATE ${GRACEMONT_FLAGS})
 target_link_libraries(exp5b_qsa_kv_splice PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
 
+add_executable(dee_compat_test
+    tests/dee_compat_test.cpp
+)
+target_include_directories(dee_compat_test PRIVATE src)
+target_compile_options(dee_compat_test PRIVATE ${GRACEMONT_FLAGS})
+
 enable_testing()
 add_test(NAME dynamic_engram_smoke COMMAND dynamic_engram_smoke_test)
-
 add_test(NAME dynamic_engram_check_failure COMMAND dynamic_engram_smoke_test --check-failure)
 set_tests_properties(dynamic_engram_check_failure PROPERTIES WILL_FAIL TRUE)
 add_test(NAME dynamic_engram_io_status COMMAND dynamic_engram_smoke_test --io-status)
 add_test(NAME dynamic_engram_snapshot_validation COMMAND dynamic_engram_smoke_test --snapshot-validation)
 add_test(NAME io_engine_stress COMMAND io_engine_stress_test)
 add_test(NAME dynamic_engram_kernel_numeric COMMAND dynamic_engram_kernel_numeric)
+add_test(NAME dee_compat COMMAND dee_compat_test)
