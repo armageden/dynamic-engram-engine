@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/io_uring.h>
@@ -81,6 +82,7 @@ public:
         if (reqs.empty()) return;
         if (using_io_uring) {
             if (reqs.size() <= sq_entries_) {
+                inflight_reqs_.assign(reqs.begin(), reqs.end()); // kept for CQE result checks
                 const unsigned smask = *sq_mask_;
                 unsigned tail = *sq_tail_;
                 for (std::size_t i = 0; i < reqs.size(); ++i) {
@@ -106,8 +108,7 @@ public:
                 uring_pending_ = reqs.size() - static_cast<std::size_t>(rem);
                 // Safety fallback if any tail SQE could not be submitted
                 for (std::size_t i = uring_pending_; i < reqs.size(); ++i) {
-                    ssize_t got = pread(fd_, reqs[i].dst_aligned, reqs[i].bytes, static_cast<off_t>(reqs[i].file_offset));
-                    (void)got;
+                    read_fallback(reqs[i]);
                 }
             } else {
                 uring_thread_ = std::thread([this, reqs]() { run_uring_batch(reqs); });
@@ -131,6 +132,10 @@ public:
                 unsigned head = *cq_head_;
                 const unsigned ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
                 while (head != ctail && uring_pending_ > 0) {
+                    const struct io_uring_cqe &cqe = cqes_[head & *cq_mask_];
+                    if (cqe.user_data < inflight_reqs_.size()) {
+                        check_cqe(inflight_reqs_[cqe.user_data], cqe.res);
+                    }
                     head++;
                     uring_pending_--;
                 }
@@ -151,6 +156,52 @@ public:
     }
 
 private:
+    // A CQE with res != requested bytes means the kernel did not fill dst (e.g. -EINVAL when
+    // dst is not aligned to the device's dma_alignment, typically 512 B on SATA/AHCI).
+    // Without this check the caller silently consumes stale buffer contents.
+    void check_cqe(const IoReadReq &r, int res) {
+        if (res < 0 || static_cast<std::size_t>(res) != r.bytes) read_fallback(r, res);
+    }
+
+    // Re-reads one request through a page-aligned bounce buffer, which satisfies O_DIRECT
+    // alignment rules on any block device, then copies into the caller's buffer.
+    void read_fallback(const IoReadReq &r, int first_res = 0) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr,
+                         "[IO] WARNING: O_DIRECT read failed or was short (res=%d%s%s, dst=%p, off=%llu, len=%zu); "
+                         "falling back to bounce-buffer reads. Check /sys/block/<dev>/queue/dma_alignment.\n",
+                         first_res, first_res < 0 ? ", " : "", first_res < 0 ? std::strerror(-first_res) : "",
+                         r.dst_aligned, static_cast<unsigned long long>(r.file_offset), r.bytes);
+        }
+        constexpr uint64_t kPage = 4096;
+        const uint64_t start = r.file_offset & ~(kPage - 1);
+        const uint64_t head_skip = r.file_offset - start;
+        const std::size_t span = static_cast<std::size_t>(((head_skip + r.bytes + kPage - 1) / kPage) * kPage);
+        void *bounce = nullptr;
+        if (posix_memalign(&bounce, kPage, span) != 0 || bounce == nullptr) {
+            std::fprintf(stderr, "[IO] ERROR: bounce buffer allocation failed (%zu B)\n", span);
+            return;
+        }
+        std::size_t done = 0;
+        while (done < span) {
+            const ssize_t got = pread(fd_, static_cast<char *>(bounce) + done, span - done,
+                                      static_cast<off_t>(start + done));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) break; // error or EOF
+            done += static_cast<std::size_t>(got);
+        }
+        const std::size_t avail = done > head_skip ? done - static_cast<std::size_t>(head_skip) : 0;
+        const std::size_t ncopy = avail < r.bytes ? avail : r.bytes;
+        if (ncopy > 0) std::memcpy(r.dst_aligned, static_cast<char *>(bounce) + head_skip, ncopy);
+        if (ncopy < r.bytes) {
+            std::memset(static_cast<char *>(r.dst_aligned) + ncopy, 0, r.bytes - ncopy);
+            std::fprintf(stderr, "[IO] ERROR: short read at off=%llu (%zu/%zu B), zero-filled\n",
+                         static_cast<unsigned long long>(r.file_offset), ncopy, r.bytes);
+        }
+        std::free(bounce);
+    }
+
     bool init_io_uring(unsigned entries) {
         if (entries < 8) entries = 8;
         struct io_uring_params p{};
@@ -221,6 +272,8 @@ private:
             unsigned head = *cq_head_;
             const unsigned ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
             while (head != ctail) {
+                const struct io_uring_cqe &cqe = cqes_[head & *cq_mask_];
+                if (cqe.user_data < reqs.size()) check_cqe(reqs[cqe.user_data], cqe.res);
                 completed++;
                 in_flight--;
                 head++;
@@ -243,8 +296,8 @@ private:
                 const std::size_t idx = next_idx_.fetch_add(1, std::memory_order_relaxed);
                 if (idx >= n) break;
                 const auto &r = owned_reqs_[idx];
-                ssize_t got = pread(fd_, r.dst_aligned, r.bytes, static_cast<off_t>(r.file_offset));
-                (void)got;
+                const ssize_t got = pread(fd_, r.dst_aligned, r.bytes, static_cast<off_t>(r.file_offset));
+                if (got < 0 || static_cast<std::size_t>(got) != r.bytes) read_fallback(r);
             }
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -268,6 +321,7 @@ private:
     bool uring_active_ = false;
     unsigned sq_entries_ = 0;
     std::size_t uring_pending_ = 0;
+    std::vector<IoReadReq> inflight_reqs_; // copy of the in-flight batch, indexed by CQE user_data
     // multi-QD pread pool state
     std::vector<std::thread> workers_;
     std::mutex mu_;
