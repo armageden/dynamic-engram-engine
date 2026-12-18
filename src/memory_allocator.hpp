@@ -24,7 +24,10 @@ public:
             throw std::bad_alloc();
         }
         const std::size_t bytes = count * sizeof(T);
-        const std::size_t align = (use_hugepage && bytes >= 65536) ? (2ULL * 1024ULL * 1024ULL) : 64ULL;
+        // Buffers >= 4 KiB may be O_DIRECT targets: SATA/AHCI disks require 512 B DMA alignment
+        // (dma_alignment=511), so use page alignment instead of 64 B.
+        const std::size_t align = (use_hugepage && bytes >= 65536) ? (2ULL * 1024ULL * 1024ULL)
+                                : (bytes >= 4096 ? 4096ULL : 64ULL);
         const std::size_t alloc_bytes = ((bytes + align - 1) / align) * align;
         void *ptr = nullptr;
         if (posix_memalign(&ptr, align, alloc_bytes) != 0 || ptr == nullptr) {
