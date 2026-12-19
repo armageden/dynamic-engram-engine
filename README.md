@@ -102,15 +102,15 @@ Full tables, methodology, and honest caveats are documented in [BENCHMARK.md](BE
 - **RAM:** 16 GB recommended (~6.5–7.5 GiB `VmRSS` depending on `--hot-experts` and MTP/SAM mode)
 - **Disk:** ~54 GB free on a fast NVMe SSD (~23 GB GGUF + ~21 GB Engram + ~10 GB tiered v2 cache)
 - **Toolchain:** C++20 compiler (GCC 12+ or Clang 16+), CMake 3.20+, OpenMP, pthreads (no `liburing-dev` or `libvulkan-dev` needed)
-- **Optional:** Intel Vulkan driver (for iGPU DP4A prefill; disable with `--no-igpu`), `poppler-utils` (`pdftotext`) / `tesseract-ocr` (for PDF ingest)
+- **Optional:** Intel Vulkan driver (for iGPU DP4A prefill; disable with `--no-igpu`), `poppler-utils` (`pdftotext`) / `tesseract-ocr` (for PDF ingest), `unzip` (for `.docx` ingest and the smoke test's docx-extraction check)
 
 ## Quickstart (Step by Step)
 
 ### 1. Install build tools (Ubuntu / Debian / Linux Mint)
 ```bash
 sudo apt update && sudo apt install -y build-essential cmake
-# Optional, for PDF ingest:
-sudo apt install -y poppler-utils tesseract-ocr
+# Optional, for PDF/docx ingest:
+sudo apt install -y poppler-utils tesseract-ocr unzip
 ```
 
 ### 2. Clone, check CPU, and build
