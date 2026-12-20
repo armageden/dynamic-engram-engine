@@ -1,0 +1,41 @@
+name: ci
+
+# PM ticket DEE-108: the project had no CI, so the only tests that existed were the ones a
+# human remembered to run. This workflow enforces the two gates that can run without the
+# 54 GB model: kernel numerics and the quality-harness self-test.
+#
+# NOTE on the runner: `-march=gracemont` needs GCC >= 13, hence ubuntu-24.04. The runner does
+# not need AVX-VNNI at runtime: both the smoke test and the kernel numeric test only execute
+# AVX2/F16C paths. The AVX-VNNI decode path is exercised on real hardware, not here.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: g++ --version | head -1 && cmake --version | head -1
+
+      - name: Configure
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build
+        run: cmake --build build -j"$(nproc)"
+
+      - name: Kernel numerics (A2-4L / A2-8L vs decoded reference, packer SNR)
+        run: ./build/dynamic_engram_kernel_numeric
+
+      - name: Smoke suite (I/O, formats, session state)
+        run: ctest --test-dir build --output-on-failure -E io_engine_stress
+
+      - name: Quality harness self-test
+        run: python3 tools/quality_eval.py --self-test
+
+  # Deliberately NOT in CI yet: io_engine_stress needs io_uring, which containerised runners
+  # often block (EPERM on io_uring_setup). Run it on the reference machine before a release.
