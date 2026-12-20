@@ -55,8 +55,12 @@ public:
         }
     }
 
-    ~DeltaIoEngine() {
-        (void) wait_batch();
+    ~DeltaIoEngine() noexcept {
+        // wait_batch() latches ring failures by throwing (an incomplete read must never be
+        // consumed silently), but a destructor is implicitly noexcept, so an exception here
+        // would be std::terminate() -> SIGABRT instead of the clean error the caller already
+        // got from wait_batch_checked(). Draining is therefore best-effort only.
+        try { (void) wait_batch(); } catch (...) {}
         if (using_io_uring) {
             destroy_io_uring();
         } else {
@@ -156,13 +160,17 @@ private:
         const std::size_t n = reqs.size();
         const unsigned smask = *sq_mask_;
         std::size_t placed = 0;
+        int full_spins = 0;
         while (placed < n) {
             const unsigned head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
             unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
             const unsigned room = sq_entries_ - (tail - head);
             if (room == 0) { // ring full: let the kernel drain a slot, do not overwrite live SQEs
-                if (enter_ring(0, 1) <= 0 && errno != EINTR) { uring_broken_ = true; break; }
-                continue;
+                const long rc = enter_ring(0, 1);
+                if (rc < 0 && errno != EINTR) { uring_broken_ = true; break; }
+                if (++full_spins < 4096) continue;
+                uring_broken_ = true; // no forward progress: never spin forever
+                break;
             }
             const unsigned to_fill = static_cast<unsigned>(std::min<std::size_t>(n - placed, room));
             for (unsigned i = 0; i < to_fill; ++i) {
@@ -199,6 +207,9 @@ private:
         uring_unplaced_ = n - placed;
     }
 
+    // Blocks until every SQE handed to the kernel has produced a CQE. There is deliberately
+    // no timeout: waiting forever on a desynchronised ring is preferred over consuming a
+    // half-filled buffer. A permanent stall therefore surfaces as a hang, not as bad logits.
     void drain_cq() {
         int spins = 0;
         while (uring_pending_ > 0) {
