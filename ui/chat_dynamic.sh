@@ -13,12 +13,14 @@ has_think_opt=0
 has_temp=0
 has_rp=0
 has_pres=0
+has_freq=0
 for arg in "$@"; do
   case "${arg}" in
     --think-budget) has_think_opt=1 ;;
     --temp) has_temp=1 ;;
     --repeat-penalty) has_rp=1 ;;
     --presence-penalty) has_pres=1 ;;
+    --frequency-penalty) has_freq=1 ;;
   esac
 done
 
@@ -27,11 +29,15 @@ if [[ ${has_think_opt} -eq 1 ]]; then
   [[ ${has_temp} -eq 0 ]] && SAMPLING_ARGS+=(--temp 0.45)
   [[ ${has_rp} -eq 0 ]]   && SAMPLING_ARGS+=(--repeat-penalty 1.05)
   [[ ${has_pres} -eq 0 ]] && SAMPLING_ARGS+=(--presence-penalty 0.0)
+  [[ ${has_freq} -eq 0 ]] && SAMPLING_ARGS+=(--frequency-penalty 0.4)
 else
   SAMPLING_ARGS+=(--no-think)
   [[ ${has_temp} -eq 0 ]] && SAMPLING_ARGS+=(--temp 0.25)
   [[ ${has_rp} -eq 0 ]]   && SAMPLING_ARGS+=(--repeat-penalty 1.05)
   [[ ${has_pres} -eq 0 ]] && SAMPLING_ARGS+=(--presence-penalty 0.0)
+  # Count-based anti-loop penalty: the binary presence penalty at T<=0.25 is one order of
+  # magnitude too weak to leave a "helpfulness loop" (measured: 255 tok -> 44 tok + clean EOS).
+  [[ ${has_freq} -eq 0 ]] && SAMPLING_ARGS+=(--frequency-penalty 0.4)
 fi
 
 MODEL_DIR="${MODEL_DIR:-${HOME}/modele/Qwen4-35B-A3B}"
