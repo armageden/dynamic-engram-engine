@@ -13,7 +13,7 @@ It executes **Qwen4-35B-A3B (57B total with 20.5B static Engram)** entirely offl
 ## Key Features
 
 - **100% offline & zero external dependencies:** Pure C++20 with OpenMP, pthreads, and optional Vulkan iGPU prefill (`dlopen`).
-- **Hybrid 57B MoE + Engram runtime:** 30-layer Gated DeltaNet (`FP16` state), 10-layer QSA (`INT8` KV cache), 256 routed experts (`K=8` exact, `144–152/256` pinned in RAM, cold experts streamed via `io_uring` / `pread` + `O_DIRECT`), and 20.5B static Engram table.
+- **Hybrid 57B MoE + Engram runtime:** 30-layer Gated DeltaNet (`FP16` state), 10-layer QSA (`INT8` KV cache), 256 routed experts (`K=8` exact, `144–152/256` resident in RAM as mmap page cache, cold experts streamed via `io_uring` / `pread` + `O_DIRECT`), and 20.5B static Engram table.
 - **Dynamic User-Engram (`.engram_delta`):** Fixed-size builder with windowed ingestion for `.txt`, `.md`, `.pdf`, `.docx`, `.odt`, `.epub`, and `.csv`, with L2-normalized Layer-1 PLE blending (`gate <= 0.30`). The CLI buffers the extracted text and token sequence before ingestion.
 - **QSA KV Splicing (`.qsa_kv`):** Precompiled 10-layer QSA INT8 KV blocks with RoPE-rebased multi-chunk stitching (`[#2][#1][Q]` ordering).
 - **160-byte MoE Router Fingerprints (`.moe_fp`):** Zero-model semantic & cross-lingual fallback routing built from `L12..L31` Top-8 router histograms with optional mean-centering (`bg_mean`).
@@ -31,7 +31,7 @@ flowchart LR
     UE -->|"0-prefill splice\n[#2][#1][Q]"| QSA["10L QSA\n(INT8 KV cache)"]
     UE -->|"L1 PLE blend\n(gate <= 0.30)"| EN["Static 20.5B Engram\n+ .engram_delta (NVMe)"]
 
-    RT -->|"hot (152/256)"| RAM["Pinned Hot Experts\n(RAM, 0 MiB swap)"]
+    RT -->|"hot (152/256)"| RAM["Hot Experts\n(mmap, 0 MiB swap)"]
     RT -->|"cold"| NVME["Cold Experts\n(NVMe io_uring / pread)"]
 
     EN --> DN["30L Gated DeltaNet\n(FP16 state)"]
@@ -46,15 +46,19 @@ flowchart LR
 
 ## Key Measured Results (Intel N100)
 
+> All figures below are for an **otherwise idle machine**. See [Benchmarking](#benchmarking):
+> with a desktop browser open, the same binary loses about 40% of its throughput.
+
 | Metric / Optimization | Measured Result | Notes |
 |---|---|---|
-| Effective read ceiling (`bench/stream_roof.c`, fan max) | **~13.5 GB/s** | `copy` 12.18 GB/s @4T (8.86 @1T), `triad` 10.15 GB/s; two independent read-only decode kernels agree at 13.23 / 13.48 GB/s. The commonly quoted `21.67 GB/s` DDR4-3200 figure is the theoretical single-channel peak and is not reachable here |
-| Decode memory throughput (`PURE_AR`, `--gen 400`, fan max) | **12.02 GB/s = 89%** of the measured ceiling | `1142 MB/token`: `dense` 549 MB @13.23 (98%), `hc` 190 MB @13.48 (100%), `moe` 350 MB @10.74 (80%), `lm` 38.6 MB @11.70, `ple` 4.7 MB @3.62 |
-| Thread scaling `-t1` -> `-t4` (`PURE_AR`, `--gen 400`, fan max) | **2.32x** (`220.8 -> 95.0 ms/t`) | one core reaches only 5.17 GB/s, four reach 12.02 GB/s. `--threads 4` is required, not cosmetic |
+| Effective read ceiling | **>= 15.1 GB/s** (a floor, not a roof) | the in-decoder `hc` kernel sustains `15.1 GB/s` and `dense` `14.5 GB/s` on an idle machine; `bench/stream_roof.c` gives `copy` 12.18 / `triad` 10.15 GB/s, but that probe was run with background load, so the real ceiling is higher and needs re-measuring. The commonly quoted `21.67 GB/s` DDR4-3200 figure is the theoretical single-channel peak |
+| Decode throughput, idle machine (`PURE_AR`, `--gen 400`, fan max) | **87.0-88.5 ms/t**, `11.3-11.4 tok/s`, **~13.0 GB/s** aggregate | 3 consecutive runs, **1.7% spread**. `1142 MB/token`: `dense` 549 MB @14.5 GB/s, `hc` 190 MB @15.1, `moe` 350 MB @11.4, `lm` 38.6 MB @12.0, `ple` 4.7 MB @5.9 |
+| Thread scaling `-t1` -> `-t4` (`PURE_AR`, `--gen 400`) | **2.32x** (`220.8 -> 95.0 ms/t`) | one core reaches only 5.17 GB/s, four reach 12.02 GB/s, so `--threads 4` is required, not cosmetic. Both legs were taken with background load on the machine: the direction is certain, the ratio is **pending re-measurement** (a clean `-t4` run is `87.7 ms/t`) |
+| Background load sensitivity (browser open vs idle, identical command) | **`87.7 -> 150-232 ms/t`** | idle runs are reproducible to **1.7%**; one browser session costs **1.7-2.7x**. Every stage degrades uniformly while `BEST` stays `~12.5 tok/s`; no swap (`VmSwap = 0`), flat `VmRSS`. A 4-core / 16 GB machine has no headroom for a second workload |
 | `lm_head` 1-bit sieve (`sieve_k_cand`: `4096 → 1024`) | **-19.7% ms/t** (`4.962 → 3.986 ms/t`) | `160/160` (**100.0%**) Top-1 agreement, `19.97/20` Top-20 overlap |
 | `ple_key` / `ple_value` (`Q8_0 → Q4_0 VNNI`) | **-10.00 MiB RAM**, **~-40.3% ms/t** | `21.25 → 11.25 MiB`; `2.621 → 1.564 ms/t` at matched clock (`rp=1.00`), 0 loops (`256 tok`), `3/3` factual recall |
 | Process swap (`152/256` hot experts, `16K` ctx) | **0 MiB `VmSwap`** | `~6.96–6.98 GiB VmRSS` in `PURE_AR` (`--no-mtp --no-suffix`) |
-| Best sustained OpenMP profile (`PURE_AR`, ~3 min) | **`4T_PASSIVE`** (`7.28 tok/s` mean, `7.70` steady) | `--threads 4`, `OMP_WAIT_POLICY=PASSIVE`, `GOMP_SPINCOUNT=0`, `OMP_PROC_BIND=false`. The ranking of the profiles stands; the absolute value is **pending re-measurement** - a fresh-cache `--gen 400` run on the same machine reaches `10.5 tok/s` (`95.0 ms/t`), so this row predates the swap/stray-process confounder identified below |
+| Best sustained OpenMP profile (`PURE_AR`, ~3 min) | **`4T_PASSIVE`** (`7.28 tok/s` mean, `7.70` steady) | `--threads 4`, `OMP_WAIT_POLICY=PASSIVE`, `GOMP_SPINCOUNT=0`, `OMP_PROC_BIND=false`. The ranking of the profiles stands; the absolute value is **pending re-measurement** - an idle-machine `--gen 400` run on the same box reaches `11.4 tok/s` (`87.7 ms/t`), so this row predates the background-load finding noted above |
 
 > **Thermal note (revised 2026-12-20):** Earlier versions of this file claimed that
 > continuous decode exceeds `72 °C` and triggers EC/DPTF clock cycling. **That claim did not
@@ -68,10 +72,13 @@ flowchart LR
 > | package temperature | `48 -> 66 °C`, far below the trip point |
 >
 > A 6% clock difference cannot explain a 2.3x gap. What produced the apparent throttling
-> was **memory pressure**: the slow run behaved like a single-threaded one (`220.5 ms/t`,
-> identical to a genuine `-t1` run at `220.8 ms/t`) even though it was started with
-> `--threads 4`, and every decoder stage slowed down uniformly (2.1-2.7x) - the signature
-> of a contended resource, not of hot cores. See [Benchmarking](#benchmarking).
+> was **background load**: the slow runs were taken with a desktop browser open. The
+> identical command on an idle machine gives `87.0-88.5 ms/t` (3 runs, 1.7% spread);
+> with a browser in the background it gives `150-232 ms/t`, with **every stage degraded
+> uniformly** (1.7-2.7x) while `BEST` stays at `~12.5 tok/s` - a contended machine, not hot
+> silicon. On a 4-core / 16 GB box there is no slack: one decode run holds ~7 GiB and the
+> cache file wants another ~10 GiB, so a browser steals cores *and* the page cache that the
+> hot experts are read from. See [Benchmarking](#benchmarking).
 
 Full tables, methodology, and honest caveats are documented in [BENCHMARK.md](BENCHMARK.md).
 
@@ -188,7 +195,10 @@ cd dynamic-engram-engine
 
 # 1. No leftover process holding RAM - one run needs ~7 GiB of a 16 GB machine.
 ps -eo comm= | grep dynamic_engram
-free -m | awk '/Swap:/{print "swap used:", $3, "MiB"}'
+awk '/SwapTotal|SwapFree/{printf "%s %s kB\n", $1, $2}' /proc/meminfo
+
+# 1b. Nothing else consuming CPU - a browser is enough to halve throughput.
+ps -eo pcpu,comm --sort=-pcpu | head -5
 
 # 2. Hardware throttle counters, summed over all CPUs. The delta must be 0.
 thr() { cat /sys/devices/system/cpu/cpu*/thermal_throttle/*_throttle_count \
@@ -207,11 +217,17 @@ echo "after: $(thr)"    # must equal "before"
 
 Rules this project learned the hard way:
 
+- **Close everything else, especially a browser.** On this box a single browser session moves
+  an identical run from `87.7` to `150-232 ms/t`: it takes CPU *and* it takes the page cache
+  away from the hot experts, so the slowdown shows up in the decoder (`dense`, `hc`, `moe`),
+  not in `io`. With the machine idle, three consecutive runs agree to **1.7%** - that is the
+  reproducibility this benchmark is capable of, and the only regime where an A/B means
+  anything.
 - **An A/B must differ in exactly one variable.** Changing the fan, the cache state and the
   number of live processes at once produces irreproducible 2.3x effects.
 - **Judge steady state, not the first tokens.** That is what `--gen 400` is for.
-- **A slowdown that is uniform across all stages means a contended resource** (swap, a
-  stray process, a shared core) - not hot silicon.
+- **A slowdown that is uniform across all stages means a contended resource** (a stray
+  process, a browser, a shared core) - not hot silicon.
 - **A stage that gets slower with more threads** (here `io`: `0.9 ms` at `-t1` vs `2.2 ms`
   at `-t4`) points at contention or serialization in that stage, and is worth profiling on
   its own.
@@ -235,7 +251,8 @@ Session snapshots written by this version use format v2. Older `.n100state` file
 
 - **Single-stream edge focus:** Designed for single-user interactive inference on constrained RAM, not multi-tenant serving or continuous batching.
 - **Architecture target:** Compiled with `-march=gracemont` (Intel N100 / Alder Lake-N); older CPUs without AVX-VNNI are not supported.
-- **Benchmark hygiene:** Sustained-load numbers are easily confounded by memory pressure - a leftover CLI process or a swapped-out page makes **every** stage ~2.3x slower while looking exactly like throttling. Temperature has not been shown to affect steady-state throughput on this platform. Check `free -m`, `ps -eo comm= | grep dynamic_engram` and the `thermal_throttle` counters before trusting any number, including the ones in this file.
+- **Background load costs ~40% of throughput:** on this 4-core / 16 GB box a desktop browser is enough to move an identical run from `87.7 ms/t` (`11.4 tok/s`) to `150-232 ms/t` (`6.5-4.3 tok/s`). It takes cores *and* the page cache the hot experts are read from, so the loss appears in `dense` / `hc` / `moe`, not in `io`. That `6.5 tok/s` is the realistic figure for chatting while browsing; close the browser for the figures in the table above.
+- **Benchmark hygiene:** with 4 cores and 16 GB, a leftover CLI process or any background app shows up as a `1.7-2.7x` slowdown of **every** stage - the same signature a throttled CPU would produce. Temperature has not been shown to affect steady-state throughput here (the `thermal_throttle` counters stayed flat across a 400-token run). Check `ps -eo comm= | grep dynamic_engram`, `ps -eo pcpu,comm --sort=-pcpu | head -5` and the `thermal_throttle` counters before trusting any number, including the ones in this file.
 - **No bundled weights:** You must supply your own Qwen4-35B-A3B GGUF, static Engram file, and tiered v2 cache (generated via `--build-cache`).
 
 ## License
