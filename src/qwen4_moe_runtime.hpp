@@ -1095,20 +1095,32 @@ struct Qwen4MoeRuntime {
             }
 
             const double td0 = now_ms();
+            double tp_lap = td0;
+            // Sequential lap-timer over the dense sub-stages. Unlike the original counters,
+            // this also runs on the PURE_AR path (forward_token), not only in the batched
+            // path. Zero overhead when profile_dense == false.
+            auto lap = [&](double *acc) noexcept {
+                if (!profile_dense) return;
+                const double t = now_ms(); *acc += t - tp_lap; tp_lap = t;
+            };
             if (!L.is_full_attn) {
                 // ---- Gated DeltaNet (30 layers, Qwen4 exact sigmoid output gate!) ----
                 if (mode == Qwen4RunMode::NATIVE_GGUF) {
                     alignas(32) float qkvz[12288];
                     gemv_ggml_avx2(L.attn_qkv_gate, L.t_qkv_gate, mixed_x.data(), qkvz, 12288, D_MODEL, num_threads);
+                lap(&st.dense_gemm_ms);
                     std::memcpy(qkv_buf.data(), qkvz, 8192 * sizeof(float));
                     std::memcpy(z_buf.data(), qkvz + 8192, 4096 * sizeof(float));
                 } else {
                     prepare_a2_4l_tile256_act(mixed_x.data(), D_MODEL, true, q4_layer_seed(l, 0), act_2048, sq->inv_s_attn);
+                    lap(&st.dense_prep_ms);
                     gemv_a2_8l_tile256_raw(L.c_attn_qkv,  8192, D_MODEL, act_2048, qkv_buf.data(), num_threads);
                     gemv_a2_8l_tile256_raw(L.c_attn_gate, 4096, D_MODEL, act_2048, z_buf.data(),   num_threads);
+                    lap(&st.dense_gemm_ms);
                 }
                 alignas(32) float ba_raw[64];
                 gemv_ggml_avx2(L.ssm_ba_ram.data(), L.t_ssm_ba, mixed_x.data(), ba_raw, 64, D_MODEL, 1);
+                lap(&st.dense_gemm_ms);
 
                 const int dli = dn_idx[static_cast<std::size_t>(l)];
                 float *cs0 = dn_conv_state.data() + static_cast<std::size_t>(dli) * 3ULL * 8192ULL;
@@ -1121,6 +1133,7 @@ struct Qwen4MoeRuntime {
                     cs0[c] = cs1[c]; cs1[c] = cs2[c]; cs2[c] = cur;
                     qkv_buf[c] = q4_silu(acc);
                 }
+                lap(&st.dense_dn_conv_ms);
                 float *Q_base = qkv_buf.data(), *K_base = qkv_buf.data() + 2048, *V_base = qkv_buf.data() + 4096;
                 for (int h = 0; h < DN_QK_HEADS; ++h) {
                     float *qh = Q_base + h * DN_HDIM, *kh = K_base + h * DN_HDIM;
@@ -1167,6 +1180,7 @@ struct Qwen4MoeRuntime {
                     q4_rms_norm_vec(oh, L.ssm_norm.data(), oh, DN_HDIM, rms_eps);
                     for (int r = 0; r < DN_HDIM; ++r) oh[r] *= q4_sigmoid(zh[r]);
                 }
+                lap(&st.dense_dn_rec_ms);
 
                 if (calib_max) {
                     for (int i = 0; i < 4096; ++i)
@@ -1174,9 +1188,12 @@ struct Qwen4MoeRuntime {
                 }
                 if (mode == Qwen4RunMode::NATIVE_GGUF) {
                     gemv_ggml_avx2(L.ssm_out, L.t_ssm_out, dn_out.data(), blk_out.data(), D_MODEL, 4096, num_threads);
+                    lap(&st.dense_gemm_ms);
                 } else {
                     prepare_a2_4l_tile256_act(dn_out.data(), 4096, true, q4_layer_seed(l, 1), act_4096, sq->inv_s_out);
+                    lap(&st.dense_prep_ms);
                     gemv_a2_8l_tile256_raw(L.c_ssm_out, D_MODEL, 4096, act_4096, blk_out.data(), num_threads);
+                    lap(&st.dense_gemm_ms);
                 }
             } else {
                 // ---- Qwen Sparse Attention (QSA, 10 layers) ----
@@ -1185,11 +1202,14 @@ struct Qwen4MoeRuntime {
                     gemv_ggml_avx2(L.attn_q, L.t_q, mixed_x.data(), q_full.data(), 8192, D_MODEL, num_threads);
                     gemv_ggml_avx2(L.attn_k, L.t_k, mixed_x.data(), k_buf.data(),  512,  D_MODEL, num_threads);
                     gemv_ggml_avx2(L.attn_v, L.t_v, mixed_x.data(), v_buf.data(),  512,  D_MODEL, num_threads);
+                    lap(&st.dense_gemm_ms);
                 } else {
                     prepare_a2_4l_tile256_act(mixed_x.data(), D_MODEL, true, q4_layer_seed(l, 0), act_2048, sq->inv_s_attn);
+                    lap(&st.dense_prep_ms);
                     gemv_a2_8l_tile256_raw(L.c_attn_q, 8192, D_MODEL, act_2048, q_full.data(), num_threads);
                     gemv_a2_8l_tile256_raw(L.c_attn_k, 512,  D_MODEL, act_2048, k_buf.data(),  num_threads);
                     gemv_a2_8l_tile256_raw(L.c_attn_v, 512,  D_MODEL, act_2048, v_buf.data(),  num_threads);
+                    lap(&st.dense_gemm_ms);
                 }
                 alignas(32) float q_cur[4096], g_cur[4096];
                 for (int h = 0; h < GQA_Q_HEADS; ++h) {
@@ -1273,6 +1293,7 @@ struct Qwen4MoeRuntime {
                         _mm256_storeu_ps(oh + d, _mm256_mul_ps(_mm256_loadu_ps(oh + d), q4_sigmoid_avx2(_mm256_loadu_ps(gh + d))));
                     }
                 }
+                lap(&st.dense_qsa_ms);
 
                 if (calib_max) {
                     for (int i = 0; i < 4096; ++i)
@@ -1280,11 +1301,15 @@ struct Qwen4MoeRuntime {
                 }
                 if (mode == Qwen4RunMode::NATIVE_GGUF) {
                     gemv_ggml_avx2(L.attn_o, L.t_o, attn_out.data(), blk_out.data(), D_MODEL, 4096, num_threads);
+                    lap(&st.dense_gemm_ms);
                 } else {
                     prepare_a2_4l_tile256_act(attn_out.data(), 4096, true, q4_layer_seed(l, 1), act_4096, sq->inv_s_out);
+                    lap(&st.dense_prep_ms);
                     gemv_a2_8l_tile256_raw(L.c_attn_o, D_MODEL, 4096, act_4096, blk_out.data(), num_threads);
+                    lap(&st.dense_gemm_ms);
                 }
             }
+            lap(&st.dense_gemm_ms);
             st.dense_ms += (now_ms() - td0);
 
             // Post-Attention HC Combine + Pre-FFN HC Mix

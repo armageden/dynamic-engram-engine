@@ -1650,9 +1650,24 @@ int main(int argc, char **argv) try {
                         k_eff, mean_a, a_p50, a_p90, rt.engram_prune_alpha, r_p50, r_p90, tot_ep_cold, tot_ep_hot);
         }
         if (profile_dense && !json_chat) {
-            std::printf("[DENSE-PROFILE] prep %.1f + gemm %.1f + dn_conv %.1f + dn_rec %.1f + qsa %.1f = %.1f ms/t (B>=2 batched)\n",
-                        sum_d_prep * inv_t, sum_d_gemm * inv_t, sum_d_conv * inv_t, sum_d_rec * inv_t, sum_d_qsa * inv_t,
-                        (sum_d_prep + sum_d_gemm + sum_d_conv + sum_d_rec + sum_d_qsa) * inv_t);
+            // Do not print a line of zeros when the active path is not instrumented: that
+            // made an unmeasured mode look like a mode with zero cost. Also report the
+            // unattributed remainder (sum_dense - parts) so gaps in coverage are visible
+            // instead of hiding inside rounding.
+            const double d_parts = sum_d_prep + sum_d_gemm + sum_d_conv + sum_d_rec + sum_d_qsa;
+            const char *d_path = (!mtp_active && !dflash2_active && !sam_only_active)
+                                     ? "PURE_AR / single-token" : "batched B>=2";
+            if (d_parts <= 0.0) {
+                std::fprintf(stderr,
+                             "[DENSE-PROFILE] NO DATA: this path does not instrument dense sub-stages "
+                             "(0.0 ms/t is not a result, it is a missing measurement).\n");
+            } else {
+                std::printf("[DENSE-PROFILE] prep %.1f + gemm %.1f + dn_conv %.1f + dn_rec %.1f + qsa %.1f "
+                            "= %.1f ms/t | dense total %.1f ms/t | unattributed %.1f ms/t (%s)\n",
+                            sum_d_prep * inv_t, sum_d_gemm * inv_t, sum_d_conv * inv_t, sum_d_rec * inv_t,
+                            sum_d_qsa * inv_t, d_parts * inv_t, sum_dense * inv_t,
+                            (sum_dense - d_parts) * inv_t, d_path);
+            }
         }
     };
 
