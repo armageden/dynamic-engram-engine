@@ -138,6 +138,15 @@ public:
         if (row_bytes == 0 || row_bytes > SECTOR_SZ) {
             throw std::runtime_error("Unsupported Engram tensor type or row_bytes > 4096");
         }
+        // pending_inner_off[] is a fixed [MAX_HEADS * MAX_BATCH] member array, so a corrupt or
+        // hostile GGUF that advertises more heads than MAX_HEADS would overflow it inside the
+        // object (silent in-Object memory corruption). Reject the geometry instead.
+        if (n_heads <= 0 || n_heads > static_cast<int>(MAX_HEADS) ||
+            head_dim <= 0 || head_dim > static_cast<int>(SECTOR_SZ) ||
+            static_cast<std::size_t>(n_heads) * MAX_BATCH > MAX_HEADS * MAX_BATCH) {
+            throw std::runtime_error("Engram PLE geometry out of range (n_heads=" + std::to_string(n_heads) +
+                                     ", head_dim=" + std::to_string(head_dim) + ")");
+        }
         tensor_file_off = meta.data_base + td.offset;
         tensor_scale = 1.0f;
         if (meta.tensors.count("per_layer_token_embd.scale")) {
@@ -846,8 +855,11 @@ inline int apply_engram_gated_pruning(
     float orig_sum = 0.0f;
     for (int k = 0; k < k_in; ++k) orig_sum += top_w[k];
 
-    int keep_e[16]{};
-    float keep_w[16]{};
+    // keep_e/keep_w are fixed-size: never accept a k_in that would overflow them.
+    constexpr int kMaxRouted = 16;
+    if (k_in > kMaxRouted) return k_in;
+    int keep_e[kMaxRouted]{};
+    float keep_w[kMaxRouted]{};
     int k_out = 0;
     int p_cold = 0, p_hot = 0;
 

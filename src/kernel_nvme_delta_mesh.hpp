@@ -81,35 +81,9 @@ public:
         wait_batch_checked();
         if (reqs.empty()) return;
         if (using_io_uring) {
+            if (uring_broken_) throw std::runtime_error("io_uring engine failed permanently; restart the process");
             if (reqs.size() <= sq_entries_) {
-                inflight_reqs_.assign(reqs.begin(), reqs.end()); // kept for CQE result checks
-                const unsigned smask = *sq_mask_;
-                unsigned tail = *sq_tail_;
-                for (std::size_t i = 0; i < reqs.size(); ++i) {
-                    const unsigned idx = tail & smask;
-                    struct io_uring_sqe *sqe = &sqes_[idx];
-                    std::memset(sqe, 0, sizeof(*sqe));
-                    sqe->opcode = IORING_OP_READ;
-                    sqe->fd = fd_;
-                    sqe->off = reqs[i].file_offset;
-                    sqe->addr = reinterpret_cast<uint64_t>(reqs[i].dst_aligned);
-                    sqe->len = static_cast<uint32_t>(reqs[i].bytes);
-                    sqe->user_data = i;
-                    sq_array_[idx] = idx;
-                    tail++;
-                }
-                __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE);
-                unsigned rem = static_cast<unsigned>(reqs.size());
-                while (rem > 0) {
-                    long rc = syscall(__NR_io_uring_enter, ring_fd_, rem, 0U, 0U, nullptr, 0);
-                    if (rc <= 0) break;
-                    rem -= static_cast<unsigned>(rc);
-                }
-                uring_pending_ = reqs.size() - static_cast<std::size_t>(rem);
-                // Safety fallback if any tail SQE could not be submitted
-                for (std::size_t i = uring_pending_; i < reqs.size(); ++i) {
-                    record_read_result(read_fallback(reqs[i]));
-                }
+                submit_inline(reqs);
             } else {
                 uring_thread_ = std::thread([this, reqs]() { run_uring_batch(reqs); });
                 uring_active_ = true;
@@ -128,26 +102,21 @@ public:
 
     [[nodiscard]] bool wait_batch() {
         if (using_io_uring) {
-            while (uring_pending_ > 0) {
-                unsigned head = *cq_head_;
-                const unsigned ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
-                while (head != ctail && uring_pending_ > 0) {
-                    const struct io_uring_cqe &cqe = cqes_[head & *cq_mask_];
-                    if (cqe.user_data < inflight_reqs_.size()) {
-                        check_cqe(inflight_reqs_[cqe.user_data], cqe.res);
-                    }
-                    head++;
-                    uring_pending_--;
-                }
-                __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
-                if (uring_pending_ > 0) {
-                    syscall(__NR_io_uring_enter, ring_fd_, 0U, static_cast<unsigned>(uring_pending_),
-                            IORING_ENTER_GETEVENTS, nullptr, 0);
-                }
-            }
             if (uring_active_) {
+                // The worker thread drives the ring; it must finish before we retire the batch.
                 if (uring_thread_.joinable()) uring_thread_.join();
                 uring_active_ = false;
+                if (uring_broken_) throw std::runtime_error("io_uring batch failed; refusing to use incomplete data");
+                return !batch_failed_.exchange(false, std::memory_order_relaxed);
+            }
+            drain_cq();
+            if (uring_broken_) throw std::runtime_error("io_uring batch failed; refusing to use incomplete data");
+            if (uring_unplaced_ > 0) {
+                // SQEs that were never handed to the kernel cannot race with us: a safe sync fallback.
+                for (std::size_t i = inflight_reqs_.size() - uring_unplaced_; i < inflight_reqs_.size(); ++i) {
+                    record_read_result(read_fallback(inflight_reqs_[i]));
+                }
+                uring_unplaced_ = 0;
             }
         } else {
             std::unique_lock<std::mutex> lk(mu_);
@@ -161,6 +130,106 @@ public:
     }
 
 private:
+    // ---------------------------------------------------------------------
+    // io_uring bookkeeping
+    //   user_data layout: [ generation : 32 ][ request index : 32 ]
+    //   A CQE whose generation does not match the current batch is stale and
+    //   is dropped instead of being used to index the wrong request slot.
+    //   uring_pending_ counts SQEs that were actually handed to the kernel;
+    //   uring_unplaced_ counts requests whose SQE was never filled, which are
+    //   the only ones a synchronous fallback may touch (no write race).
+    // ---------------------------------------------------------------------
+    static uint64_t make_user_data(unsigned gen, std::size_t idx) noexcept {
+        return (static_cast<uint64_t>(gen) << 32) | static_cast<uint64_t>(idx & 0xFFFFFFFFULL);
+    }
+
+    long enter_ring(unsigned to_submit, unsigned min_complete) noexcept {
+        return syscall(__NR_io_uring_enter, ring_fd_, to_submit, min_complete,
+                       min_complete ? static_cast<unsigned>(IORING_ENTER_GETEVENTS) : 0U, nullptr, 0);
+    }
+
+    void submit_inline(const std::vector<IoReadReq> &reqs) {
+        inflight_reqs_ = reqs;
+        uring_gen_ = (uring_gen_ + 1U) & 0xFFFFFFFFU;
+        uring_pending_ = 0;
+        uring_unplaced_ = 0;
+        const std::size_t n = reqs.size();
+        const unsigned smask = *sq_mask_;
+        std::size_t placed = 0;
+        while (placed < n) {
+            const unsigned head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+            unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
+            const unsigned room = sq_entries_ - (tail - head);
+            if (room == 0) { // ring full: let the kernel drain a slot, do not overwrite live SQEs
+                if (enter_ring(0, 1) <= 0 && errno != EINTR) { uring_broken_ = true; break; }
+                continue;
+            }
+            const unsigned to_fill = static_cast<unsigned>(std::min<std::size_t>(n - placed, room));
+            for (unsigned i = 0; i < to_fill; ++i) {
+                const std::size_t ri = placed + i;
+                const unsigned idx = tail++ & smask;
+                struct io_uring_sqe *sqe = &sqes_[idx];
+                std::memset(sqe, 0, sizeof(*sqe));
+                sqe->opcode = IORING_OP_READ;
+                sqe->fd = fd_;
+                sqe->off = reqs[ri].file_offset;
+                sqe->addr = reinterpret_cast<uint64_t>(reqs[ri].dst_aligned);
+                sqe->len = static_cast<uint32_t>(reqs[ri].bytes);
+                sqe->user_data = make_user_data(uring_gen_, ri);
+                sq_array_[idx] = idx;
+            }
+            __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE);
+            placed += to_fill;
+            uring_pending_ += to_fill; // the kernel owns these SQEs from now on
+            unsigned consumed = 0;
+            int spins = 0;
+            while (consumed < to_fill) {
+                const long rc = enter_ring(to_fill - consumed, 0);
+                if (rc < 0) {
+                    if (errno == EINTR) continue;
+                    if ((errno == EAGAIN || errno == EBUSY) && ++spins < 64) continue;
+                    uring_broken_ = true;
+                    break;
+                }
+                if (rc == 0) { if (++spins < 64) continue; uring_broken_ = true; break; }
+                consumed += static_cast<unsigned>(rc);
+            }
+            if (uring_broken_) break;
+        }
+        uring_unplaced_ = n - placed;
+    }
+
+    void drain_cq() {
+        int spins = 0;
+        while (uring_pending_ > 0) {
+            unsigned head = __atomic_load_n(cq_head_, __ATOMIC_ACQUIRE);
+            const unsigned ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
+            while (head != ctail && uring_pending_ > 0) {
+                const struct io_uring_cqe &cqe = cqes_[head & *cq_mask_];
+                const unsigned gen = static_cast<unsigned>(cqe.user_data >> 32);
+                const std::size_t idx = static_cast<std::size_t>(cqe.user_data & 0xFFFFFFFFULL);
+                if (gen == uring_gen_ && idx < inflight_reqs_.size()) {
+                    check_cqe(inflight_reqs_[idx], cqe.res);
+                    uring_pending_--;
+                } else {
+                    // Stale/garbage completion: never let it index another batch's request.
+                    std::fprintf(stderr, "[IO] WARNING: dropping stale CQE (gen %u != %u, idx %zu)\n",
+                                 gen, uring_gen_, idx);
+                }
+                head++;
+            }
+            __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
+            if (uring_pending_ > 0) {
+                const long rc = enter_ring(0, static_cast<unsigned>(uring_pending_));
+                if (rc < 0 && errno != EINTR) {
+                    if (++spins < 64) continue;
+                    uring_broken_ = true;
+                    break;
+                }
+            }
+        }
+    }
+
     // A CQE with res != requested bytes means the kernel did not fill dst (e.g. -EINVAL when
     // dst is not aligned to the device's dma_alignment, typically 512 B on SATA/AHCI).
     // Without this check the caller silently consumes stale buffer contents.
@@ -234,6 +303,7 @@ private:
             mmap(nullptr, sqes_sz_, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_POPULATE, rfd, IORING_OFF_SQES));
         if (sqes_ == MAP_FAILED) { destroy_io_uring(); return false; }
 
+        sq_head_  = reinterpret_cast<unsigned *>(static_cast<char *>(sq_ptr_) + p.sq_off.head);
         sq_tail_  = reinterpret_cast<unsigned *>(static_cast<char *>(sq_ptr_) + p.sq_off.tail);
         sq_mask_  = reinterpret_cast<unsigned *>(static_cast<char *>(sq_ptr_) + p.sq_off.ring_mask);
         sq_array_ = reinterpret_cast<unsigned *>(static_cast<char *>(sq_ptr_) + p.sq_off.array);
@@ -254,14 +324,18 @@ private:
     }
 
     void run_uring_batch(const std::vector<IoReadReq> &reqs) {
-        std::size_t submitted = 0, completed = 0;
-        int in_flight = 0;
+        uring_gen_ = (uring_gen_ + 1U) & 0xFFFFFFFFU;
+        uring_pending_ = 0;
+        const std::size_t n = reqs.size();
         const unsigned smask = *sq_mask_;
-
-        while (completed < reqs.size()) {
+        std::size_t submitted = 0;
+        std::size_t completed = 0;
+        while (completed < n) {
+            unsigned tail = __atomic_load_n(sq_tail_, __ATOMIC_RELAXED);
+            const unsigned sq_head = __atomic_load_n(sq_head_, __ATOMIC_ACQUIRE);
+            unsigned room = sq_entries_ - (tail - sq_head);
             unsigned to_sub = 0;
-            unsigned tail = *sq_tail_;
-            while (in_flight < qd_ && submitted < reqs.size()) {
+            while (room > 0 && submitted < n) {
                 const unsigned idx = tail & smask;
                 struct io_uring_sqe *sqe = &sqes_[idx];
                 std::memset(sqe, 0, sizeof(*sqe));
@@ -270,21 +344,30 @@ private:
                 sqe->off = reqs[submitted].file_offset;
                 sqe->addr = reinterpret_cast<uint64_t>(reqs[submitted].dst_aligned);
                 sqe->len = static_cast<uint32_t>(reqs[submitted].bytes);
-                sqe->user_data = submitted;
+                sqe->user_data = make_user_data(uring_gen_, submitted);
                 sq_array_[idx] = idx;
-                tail++; to_sub++; submitted++; in_flight++;
+                tail++; room--; to_sub++; submitted++; uring_pending_++;
             }
             if (to_sub > 0) __atomic_store_n(sq_tail_, tail, __ATOMIC_RELEASE);
-            const unsigned min_w = (submitted == reqs.size()) ? static_cast<unsigned>(in_flight) : 1U;
-            syscall(__NR_io_uring_enter, ring_fd_, to_sub, min_w, IORING_ENTER_GETEVENTS, nullptr, 0);
-
-            unsigned head = *cq_head_;
+            const unsigned min_w = (submitted == n) ? static_cast<unsigned>(uring_pending_)
+                                                    : static_cast<unsigned>(std::min<int>(qd_, static_cast<int>(uring_pending_)));
+            if (to_sub > 0 || min_w > 0) {
+                const long rc = enter_ring(to_sub, min_w > 0 ? min_w : 0U);
+                if (rc < 0 && errno != EINTR) {
+                    std::fprintf(stderr, "[IO] ERROR: io_uring_enter failed (%s) in worker thread\n", std::strerror(errno));
+                    uring_broken_ = true;
+                    return; // never spin forever on a dead ring
+                }
+            }
+            unsigned head = __atomic_load_n(cq_head_, __ATOMIC_ACQUIRE);
             const unsigned ctail = __atomic_load_n(cq_tail_, __ATOMIC_ACQUIRE);
             while (head != ctail) {
                 const struct io_uring_cqe &cqe = cqes_[head & *cq_mask_];
-                if (cqe.user_data < reqs.size()) check_cqe(reqs[cqe.user_data], cqe.res);
+                const unsigned gen = static_cast<unsigned>(cqe.user_data >> 32);
+                const std::size_t idx = static_cast<std::size_t>(cqe.user_data & 0xFFFFFFFFULL);
+                if (gen == uring_gen_ && idx < n) check_cqe(reqs[idx], cqe.res);
                 completed++;
-                in_flight--;
+                if (uring_pending_ > 0) uring_pending_--;
                 head++;
             }
             __atomic_store_n(cq_head_, head, __ATOMIC_RELEASE);
@@ -324,13 +407,16 @@ private:
     void *sq_ptr_ = nullptr, *cq_ptr_ = nullptr;
     struct io_uring_sqe *sqes_ = nullptr;
     std::size_t sq_sz_ = 0, cq_sz_ = 0, sqes_sz_ = 0;
-    unsigned *sq_tail_ = nullptr, *sq_mask_ = nullptr, *sq_array_ = nullptr;
+    unsigned *sq_tail_ = nullptr, *sq_head_ = nullptr, *sq_mask_ = nullptr, *sq_array_ = nullptr;
     unsigned *cq_head_ = nullptr, *cq_tail_ = nullptr, *cq_mask_ = nullptr;
     struct io_uring_cqe *cqes_ = nullptr;
     std::thread uring_thread_;
     bool uring_active_ = false;
     unsigned sq_entries_ = 0;
     std::size_t uring_pending_ = 0;
+    std::size_t uring_unplaced_ = 0;
+    unsigned uring_gen_ = 0;
+    bool uring_broken_ = false;
     std::vector<IoReadReq> inflight_reqs_; // copy of the in-flight batch, indexed by CQE user_data
     // multi-QD pread pool state
     std::vector<std::thread> workers_;

@@ -139,6 +139,7 @@ static void build_top_kp_dist(
     float repeat_penalty, float presence_penalty, const std::vector<int32_t> &recent_toks,
     std::vector<std::pair<int32_t, float>> &out_probs) {
     out_probs.clear();
+    if (temp <= 1e-4f) temp = 1e-4f; // never divide by zero / negative temperature
     const bool use_pen = !recent_toks.empty() && (repeat_penalty > 1.0001f || presence_penalty > 1e-4f);
     std::unordered_set<int32_t> seen;
     if (use_pen) {
@@ -389,13 +390,18 @@ int main(int argc, char **argv) try {
         else if (a == "--gen" && i + 1 < argc)            { max_gen = std::atoi(argv[++i]); gen_set = true; }
         else if (a == "--max-seq" && i + 1 < argc)        max_seq = std::atoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc)           { temp = static_cast<float>(std::atof(argv[++i])); temp_set = true; }
-        else if (a == "--repeat-penalty" && i + 1 < argc) { repeat_penalty = static_cast<float>(std::atof(argv[++i])); rp_set = true; }
+        else if (a == "--repeat-penalty" && i + 1 < argc) { repeat_penalty = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.5f, 4.0f); rp_set = true; }
         else if (a == "--presence-penalty" && i + 1 < argc) { presence_penalty = static_cast<float>(std::atof(argv[++i])); pres_set = true; }
     }
     if (native_mode) { use_mtp = false; use_batch_prefill = false; }
     if (chat_mode) {
         if (!gen_set) max_gen = 768;
         if (!temp_set) temp = 0.70f;
+        // --temp was the only one of the sampling knobs that bypassed the clamps that the
+        // interactive /temp command applies: a negative or >2 value silently produced an
+        // inverted / degenerate distribution, and a non-numeric argument became atof()==0.
+        if (!(temp >= 0.0f)) temp = 0.0f;      // also catches NaN
+        if (temp > 2.0f) temp = 2.0f;
         if (!rp_set) repeat_penalty = 1.10f;
         if (!pres_set) presence_penalty = (temp <= 1e-4f) ? 0.0f : (temp < 0.4f ? 0.15f : 0.50f);
         if (!think_budget_set && !json_chat) think_budget = 512;
