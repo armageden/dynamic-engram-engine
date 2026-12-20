@@ -1,5 +1,12 @@
 # Benchmarks & Empirical Findings
 
+> **Status note (2026-12-20):** every figure in this file now carries a status
+> (measured / pending / withdrawn / unmeasured) in **[RESULTS.md](RESULTS.md)**, which is
+> authoritative. Two items here are **superseded**: the thermal sweep in **§1** was taken
+> with background load and the lid removed and its throttling conclusion has been withdrawn
+> (see R-05), and the `21.67 GB/s` STREAM figure in the header is a *read* ceiling, not the
+> rate the decoder achieves (R-06). Quote §1 only as history.
+
 All numbers below were measured directly on physical hardware:
 
 - **Host:** GMKtec NucBox G3 — Intel N100 (4C/4T Gracemont, AVX2/FMA3/AVX-VNNI/GFNI/F16C, no AVX-512)

@@ -10,6 +10,13 @@ Offline, zero-dependency C++20 MoE + Engram inference engine and local knowledge
 
 It executes **Qwen4-35B-A3B (57B total with 20.5B static Engram)** entirely offline using exact `K=8` MoE routing, custom AVX2/AVX-VNNI/F16C kernels, and a persistent NVMe-backed memory layer without external ML frameworks or separate embedding models.
 
+> ### Product status: **technology preview (v0.9-alpha)**
+>
+> - **Supported model: exactly one** — `Qwen4-35B-A3B` (40L hybrid GDN/QSA, 256 experts, 20.5B Engram). The geometry is hard-coded; other models are out of scope. See [PRODUCT.md](PRODUCT.md).
+> - **Quality is not yet measured.** The engine runs the trunk at 3.06 bpw, expert gate/up at 2.06 bpw, the DeltaNet state in FP16, KV in INT8 and screens `lm_head` with a 1-bit sketch. None of that is benchmarked end-to-end against a reference implementation yet. **Treat output quality as unverified.** Tracked as DEE-101 in [PRODUCT.md](PRODUCT.md).
+> - **Every number in this repository has a status** (measured / pending / withdrawn / unmeasured) in [RESULTS.md](RESULTS.md). That file is authoritative; where this README and `RESULTS.md` disagree, `RESULTS.md` wins.
+> - **Not** an inference server, not multi-model, not for desktop use next to a browser, no tool-calling or grammars.
+
 ## Key Features
 
 - **100% offline & zero external dependencies:** Pure C++20 with OpenMP, pthreads, and optional Vulkan iGPU prefill (`dlopen`).
@@ -51,7 +58,7 @@ flowchart LR
 
 | Metric / Optimization | Measured Result | Notes |
 |---|---|---|
-| Effective read ceiling | **>= 15.1 GB/s** (a floor, not a roof) | the in-decoder `hc` kernel sustains `15.1 GB/s` and `dense` `14.5 GB/s` on an idle machine; `bench/stream_roof.c` gives `copy` 12.18 / `triad` 10.15 GB/s, but that probe was run with background load, so the real ceiling is higher and needs re-measuring. The commonly quoted `21.67 GB/s` DDR4-3200 figure is the theoretical single-channel peak |
+| Effective read ceiling | **>= 15.1 GB/s** (a floor, not a roof) | the in-decoder `hc` kernel sustains `15.1 GB/s` and `dense` `14.5 GB/s` on an idle machine; `bench/stream_roof.c` gives `copy` 12.18 / `triad` 10.15 GB/s, but that probe was run with background load, so the real ceiling is higher and needs re-measuring. `21.67 GB/s` is a **measured** STREAM *read* figure on this box (see `BENCHMARK.md`), not a theoretical peak and **not** a rate the decoder can reach - the decoder sustains `13.0 GB/s` aggregate (R-01/R-06 in [RESULTS.md](RESULTS.md)); the status of both figures is `PENDING` until one clean re-measurement settles them |
 | Decode throughput, idle machine (`PURE_AR`, `--gen 400`, fan max) | **87.0-88.5 ms/t**, `11.3-11.4 tok/s`, **~13.0 GB/s** aggregate | 3 consecutive runs, **1.7% spread**. `1142 MB/token`: `dense` 549 MB @14.5 GB/s, `hc` 190 MB @15.1, `moe` 350 MB @11.4, `lm` 38.6 MB @12.0, `ple` 4.7 MB @5.9 |
 | Thread scaling `-t1` -> `-t4` (`PURE_AR`, `--gen 400`) | **2.32x** (`220.8 -> 95.0 ms/t`) | one core reaches only 5.17 GB/s, four reach 12.02 GB/s, so `--threads 4` is required, not cosmetic. Both legs were taken with background load on the machine: the direction is certain, the ratio is **pending re-measurement** (a clean `-t4` run is `87.7 ms/t`) |
 | Background load sensitivity (browser open vs idle, identical command) | **`87.7 -> 150-232 ms/t`** | idle runs are reproducible to **1.7%**; one browser session costs **1.7-2.7x**. Every stage degrades uniformly while `BEST` stays `~12.5 tok/s`; no swap (`VmSwap = 0`), flat `VmRSS`. A 4-core / 16 GB machine has no headroom for a second workload |
@@ -182,6 +189,29 @@ ctest --test-dir build --output-on-failure
 ./build/dynamic_engram_cli --help
 ```
 
+## Quality gate
+
+Throughput without a quality figure is not a result. Two commands exist for this:
+
+```bash
+# 1. Kernel numerics: packed A2-4L/A2-8L tiles are decoded independently and compared
+#    against a scalar reference; the packer SNR is bounded. No model file needed.
+ctest --test-dir build -R kernel_numeric --output-on-failure
+
+# 2. Model quality: compare two token-level logit dumps of the same prompt at temp 0
+#    (reference = llama.cpp with the same GGUF). Self-test validates the maths first.
+python3 tools/quality_eval.py --self-test
+python3 tools/quality_eval.py --compare ref.jsonl test.jsonl \
+    --min-top1 0.95 --max-kl 0.05 --max-dlogit 0.5
+```
+
+The gate reports top-1 agreement, top-20 overlap, a top-k-restricted KL (a lower bound on the
+true KL) and a perplexity ratio when both dumps record the produced token. It exits non-zero
+below threshold, so it can run in CI. **Wiring the logit dumps is still open** (DEE-101b): the
+engine side needs `--dump-top-k` reshaped to JSONL, the reference side needs llama.cpp's
+`--save-all-logits` converted. Until that lands, K1–K3 in [RESULTS.md](RESULTS.md) are
+`UNMEASURED` and the preview status above stands.
+
 ## Benchmarking
 
 All numbers in this file and in [BENCHMARK.md](BENCHMARK.md) are taken in `PURE_AR`
@@ -242,7 +272,9 @@ Session snapshots written by this version use format v2. Older `.n100state` file
 
 - `src/` — Header-only C++20 runtime, SIMD/VNNI kernels, Vulkan DP4A prefill runner, GGUF tokenizer, and Dynamic User-Engram / QSA / SAM / MoE-FP modules.
 - `tools/` — `dynamic_engram_cli.cpp` interactive/batch CLI and standalone validation tools.
-- `tests/` — `dynamic_engram_smoke.test.cpp` unit & regression suite (`ctest`).
+- `tests/` — `dynamic_engram_smoke.test.cpp` (I/O, formats, session state) and `kernel_numeric.test.cpp` (A2-4L/A2-8L GEMV correctness, packer SNR) — both in `ctest`.
+- `tools/quality_eval.py` — quality gate: top-1 / KL / perplexity-ratio against a reference logit dump (`--self-test` included).
+- `PRODUCT.md` — scope, non-goals, KPIs, roadmap and release criteria. `RESULTS.md` — the single source of truth for every number.
 - `ui/` — Helper and launch scripts (`setup_and_build.sh`, `build_cache.sh`, `chat_dynamic.sh`, `start_engram_cli.sh`) and icon.
 - `assets/` — Repository hero banner (`banner.png`, `1280×640`, also sized for GitHub Social Preview) and live CLI screenshot (`cli-demo.png`).
 - `BENCHMARK.md` — Measured hardware numbers, caveats, and experiment summaries.
@@ -253,6 +285,9 @@ Session snapshots written by this version use format v2. Older `.n100state` file
 - **Architecture target:** Compiled with `-march=gracemont` (Intel N100 / Alder Lake-N); older CPUs without AVX-VNNI are not supported.
 - **Background load costs ~40% of throughput:** on this 4-core / 16 GB box a desktop browser is enough to move an identical run from `87.7 ms/t` (`11.4 tok/s`) to `150-232 ms/t` (`6.5-4.3 tok/s`). It takes cores *and* the page cache the hot experts are read from, so the loss appears in `dense` / `hc` / `moe`, not in `io`. That `6.5 tok/s` is the realistic figure for chatting while browsing; close the browser for the figures in the table above.
 - **Benchmark hygiene:** with 4 cores and 16 GB, a leftover CLI process or any background app shows up as a `1.7-2.7x` slowdown of **every** stage - the same signature a throttled CPU would produce. Temperature has not been shown to affect steady-state throughput here (the `thermal_throttle` counters stayed flat across a 400-token run). Check `ps -eo comm= | grep dynamic_engram`, `ps -eo pcpu,comm --sort=-pcpu | head -5` and the `thermal_throttle` counters before trusting any number, including the ones in this file.
+- **Five stacked approximations, quality unmeasured:** 3.06 bpw trunk, 2.06 bpw expert gate/up, FP16 DeltaNet state (the checkpoint is FP32), INT8 KV, 1-bit `lm_head` sieve. Each is defensible alone; the product of all five is not measured (`RESULTS.md` R-11). Do not quote this engine as "Qwen4-35B-A3B at Q4_K_M quality".
+- **No cache integrity check:** the cache header validates magic, version and file size only — a bit-flip on the SSD degrades output silently. Tracked as DEE-106.
+- **Memory has no plan B:** 5.56 GiB of hot experts sit in anonymous hugepages without `mlock`; under memory pressure the kernel will swap them and throughput collapses. Tracked as DEE-107.
 - **No bundled weights:** You must supply your own Qwen4-35B-A3B GGUF, static Engram file, and tiered v2 cache (generated via `--build-cache`).
 
 ## License
