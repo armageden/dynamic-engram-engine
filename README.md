@@ -48,13 +48,30 @@ flowchart LR
 
 | Metric / Optimization | Measured Result | Notes |
 |---|---|---|
-| DDR4-3200 read ceiling (`STREAM` AVX2, `512 MiB × 6`) | **21.67 GB/s** | `2T`: 21.51 GB/s, `3T`: 21.65 GB/s, `4T`: 20.92 GB/s |
+| Effective read ceiling (`bench/stream_roof.c`, fan max) | **~13.5 GB/s** | `copy` 12.18 GB/s @4T (8.86 @1T), `triad` 10.15 GB/s; two independent read-only decode kernels agree at 13.23 / 13.48 GB/s. The commonly quoted `21.67 GB/s` DDR4-3200 figure is the theoretical single-channel peak and is not reachable here |
+| Decode memory throughput (`PURE_AR`, `--gen 400`, fan max) | **12.02 GB/s = 89%** of the measured ceiling | `1142 MB/token`: `dense` 549 MB @13.23 (98%), `hc` 190 MB @13.48 (100%), `moe` 350 MB @10.74 (80%), `lm` 38.6 MB @11.70, `ple` 4.7 MB @3.62 |
+| Thread scaling `-t1` -> `-t4` (`PURE_AR`, `--gen 400`, fan max) | **2.32x** (`220.8 -> 95.0 ms/t`) | one core reaches only 5.17 GB/s, four reach 12.02 GB/s. `--threads 4` is required, not cosmetic |
 | `lm_head` 1-bit sieve (`sieve_k_cand`: `4096 → 1024`) | **-19.7% ms/t** (`4.962 → 3.986 ms/t`) | `160/160` (**100.0%**) Top-1 agreement, `19.97/20` Top-20 overlap |
 | `ple_key` / `ple_value` (`Q8_0 → Q4_0 VNNI`) | **-10.00 MiB RAM**, **~-40.3% ms/t** | `21.25 → 11.25 MiB`; `2.621 → 1.564 ms/t` at matched clock (`rp=1.00`), 0 loops (`256 tok`), `3/3` factual recall |
 | Process swap (`152/256` hot experts, `16K` ctx) | **0 MiB `VmSwap`** | `~6.96–6.98 GiB VmRSS` in `PURE_AR` (`--no-mtp --no-suffix`) |
-| Best sustained thermal profile (`PURE_AR`, ~3 min) | **`4T_PASSIVE`** (`7.28 tok/s` mean, `7.70` steady) | `--threads 4`, `OMP_WAIT_POLICY=PASSIVE`, `GOMP_SPINCOUNT=0`, `OMP_PROC_BIND=false` |
+| Best sustained OpenMP profile (`PURE_AR`, ~3 min) | **`4T_PASSIVE`** (`7.28 tok/s` mean, `7.70` steady) | `--threads 4`, `OMP_WAIT_POLICY=PASSIVE`, `GOMP_SPINCOUNT=0`, `OMP_PROC_BIND=false`. The ranking of the profiles stands; the absolute value is **pending re-measurement** - a fresh-cache `--gen 400` run on the same machine reaches `10.5 tok/s` (`95.0 ms/t`), so this row predates the swap/stray-process confounder identified below |
 
-> **Thermal note:** Under continuous 3-minute decode load on this N100 mini-PC, all tested OpenMP profiles exceed `72°C` and trigger EC/DPTF clock cycling. Note that thermal/sustained numbers are indicative only — an external 5 V fan on top of the open case (lid removed) was used during parts of testing (see [BENCHMARK.md](BENCHMARK.md)). `4T_PASSIVE` avoids the barrier spin-wait convoy seen with `GOMP_SPINCOUNT=10000` / `300000` and is the default in `ui/chat_dynamic.sh`.
+> **Thermal note (revised 2026-12-20):** Earlier versions of this file claimed that
+> continuous decode exceeds `72 °C` and triggers EC/DPTF clock cycling. **That claim did not
+> survive measurement and has been withdrawn.** On the reference N100, fan at maximum,
+> `--gen 400 --no-mtp --no-suffix`:
+>
+> | probe | result |
+> |---|---|
+> | `thermal_throttle/*_throttle_count`, summed over all CPUs | `1616 -> 1616` (delta **0**) |
+> | steady-state clock, tail of run | `2781 MHz` (`-t4`) vs `2964 MHz` (`-t1`), **-6.2%** |
+> | package temperature | `48 -> 66 °C`, far below the trip point |
+>
+> A 6% clock difference cannot explain a 2.3x gap. What produced the apparent throttling
+> was **memory pressure**: the slow run behaved like a single-threaded one (`220.5 ms/t`,
+> identical to a genuine `-t1` run at `220.8 ms/t`) even though it was started with
+> `--threads 4`, and every decoder stage slowed down uniformly (2.1-2.7x) - the signature
+> of a contended resource, not of hot cores. See [Benchmarking](#benchmarking).
 
 Full tables, methodology, and honest caveats are documented in [BENCHMARK.md](BENCHMARK.md).
 
@@ -158,6 +175,49 @@ ctest --test-dir build --output-on-failure
 ./build/dynamic_engram_cli --help
 ```
 
+## Benchmarking
+
+All numbers in this file and in [BENCHMARK.md](BENCHMARK.md) are taken in `PURE_AR`
+(`--no-mtp --no-suffix`) with `--gen 400`, so that the measurement sits in steady state
+instead of inside the turbo window, and with the case fan at maximum.
+
+Rule out the confounders in this order before believing any result:
+
+```bash
+cd dynamic-engram-engine
+
+# 1. No leftover process holding RAM - one run needs ~7 GiB of a 16 GB machine.
+ps -eo comm= | grep dynamic_engram
+free -m | awk '/Swap:/{print "swap used:", $3, "MiB"}'
+
+# 2. Hardware throttle counters, summed over all CPUs. The delta must be 0.
+thr() { cat /sys/devices/system/cpu/cpu*/thermal_throttle/*_throttle_count \
+        | awk '{s+=$1} END{print s}'; }
+echo "before: $(thr)"
+
+# 3. Steady-state clock during the run (ignore the first ~10 s, that is turbo).
+( while :; do grep -m1 'cpu MHz' /proc/cpuinfo; sleep 1; done ) > /tmp/clk.txt &
+CLK=$!
+./build/dynamic_engram_cli "$MODEL_GGUF" --engram "$ENGRAM_FILE" --cache "$CACHE_FILE" \
+  --hot-experts 152 --no-mtp --no-suffix --threads 4 --gen 400 \
+  --prompt "Explain hardware prefetching in three sentences."
+kill $CLK
+echo "after: $(thr)"    # must equal "before"
+```
+
+Rules this project learned the hard way:
+
+- **An A/B must differ in exactly one variable.** Changing the fan, the cache state and the
+  number of live processes at once produces irreproducible 2.3x effects.
+- **Judge steady state, not the first tokens.** That is what `--gen 400` is for.
+- **A slowdown that is uniform across all stages means a contended resource** (swap, a
+  stray process, a shared core) - not hot silicon.
+- **A stage that gets slower with more threads** (here `io`: `0.9 ms` at `-t1` vs `2.2 ms`
+  at `-t4`) points at contention or serialization in that stage, and is worth profiling on
+  its own.
+- **`/proc/cpuinfo` MHz alone is not a throttle signal.** Cross-check it against the
+  `thermal_throttle` counters and the package temperature.
+
 ## Session snapshot compatibility
 
 Session snapshots written by this version use format v2. Older `.n100state` files are rejected; regenerate them from the original session input. Version 2 binds a snapshot to the local model artifacts and runtime configuration. Copying or replacing a weight file may require regenerating snapshots even if its bytes are unchanged. Loading validates the payload in temporary memory, which adds up to one payload-sized buffer during restore.
@@ -175,7 +235,7 @@ Session snapshots written by this version use format v2. Older `.n100state` file
 
 - **Single-stream edge focus:** Designed for single-user interactive inference on constrained RAM, not multi-tenant serving or continuous batching.
 - **Architecture target:** Compiled with `-march=gracemont` (Intel N100 / Alder Lake-N); older CPUs without AVX-VNNI are not supported.
-- **Sustained thermals:** Continuous multi-minute decode exceeds `72°C` on compact N100 cooling and induces EC/DPTF frequency cycling.
+- **Benchmark hygiene:** Sustained-load numbers are easily confounded by memory pressure - a leftover CLI process or a swapped-out page makes **every** stage ~2.3x slower while looking exactly like throttling. Temperature has not been shown to affect steady-state throughput on this platform. Check `free -m`, `ps -eo comm= | grep dynamic_engram` and the `thermal_throttle` counters before trusting any number, including the ones in this file.
 - **No bundled weights:** You must supply your own Qwen4-35B-A3B GGUF, static Engram file, and tiered v2 cache (generated via `--build-cache`).
 
 ## License
