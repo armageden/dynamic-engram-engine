@@ -23,6 +23,13 @@ target_include_directories(dynamic_engram_smoke_test PRIVATE src)
 target_compile_options(dynamic_engram_smoke_test PRIVATE ${GRACEMONT_FLAGS})
 target_link_libraries(dynamic_engram_smoke_test PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
 
+add_executable(io_engine_stress_test
+    tests/io_engine_stress.cpp
+)
+target_include_directories(io_engine_stress_test PRIVATE src)
+target_compile_options(io_engine_stress_test PRIVATE ${GRACEMONT_FLAGS})
+target_link_libraries(io_engine_stress_test PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_LIBS} pthread)
+
 add_executable(exp5_deltanet_state_arith
     tools/exp5_deltanet_state_arith.cpp
 )
@@ -44,3 +51,4 @@ add_test(NAME dynamic_engram_check_failure COMMAND dynamic_engram_smoke_test --c
 set_tests_properties(dynamic_engram_check_failure PROPERTIES WILL_FAIL TRUE)
 add_test(NAME dynamic_engram_io_status COMMAND dynamic_engram_smoke_test --io-status)
 add_test(NAME dynamic_engram_snapshot_validation COMMAND dynamic_engram_smoke_test --snapshot-validation)
+add_test(NAME io_engine_stress COMMAND io_engine_stress_test)
