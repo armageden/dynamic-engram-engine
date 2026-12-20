@@ -14,7 +14,7 @@ It executes **Qwen4-35B-A3B (57B total with 20.5B static Engram)** entirely offl
 
 - **100% offline & zero external dependencies:** Pure C++20 with OpenMP, pthreads, and optional Vulkan iGPU prefill (`dlopen`).
 - **Hybrid 57B MoE + Engram runtime:** 30-layer Gated DeltaNet (`FP16` state), 10-layer QSA (`INT8` KV cache), 256 routed experts (`K=8` exact, `144–152/256` pinned in RAM, cold experts streamed via `io_uring` / `pread` + `O_DIRECT`), and 20.5B static Engram table.
-- **Dynamic User-Engram (`.engram_delta`):** `O(1)` RAM streaming document ingest (`.txt`, `.md`, `.pdf`, `.docx`, `.odt`, `.epub`, `.csv`) with L2-normalized Layer-1 PLE blending (`gate <= 0.30`).
+- **Dynamic User-Engram (`.engram_delta`):** Fixed-size builder with windowed ingestion for `.txt`, `.md`, `.pdf`, `.docx`, `.odt`, `.epub`, and `.csv`, with L2-normalized Layer-1 PLE blending (`gate <= 0.30`). The CLI buffers the extracted text and token sequence before ingestion.
 - **QSA KV Splicing (`.qsa_kv`):** Precompiled 10-layer QSA INT8 KV blocks with RoPE-rebased multi-chunk stitching (`[#2][#1][Q]` ordering).
 - **160-byte MoE Router Fingerprints (`.moe_fp`):** Zero-model semantic & cross-lingual fallback routing built from `L12..L31` Top-8 router histograms with optional mean-centering (`bg_mean`).
 - **SAM-First Speculation (`--sam-only`):** Cross-session and document-seeded suffix automaton verification (`B=3..6`), skipping the ~528 MiB MTP `blk.40` drafter when desired.
@@ -157,6 +157,10 @@ ctest --test-dir build --output-on-failure
 ```bash
 ./build/dynamic_engram_cli --help
 ```
+
+## Session snapshot compatibility
+
+Session snapshots written by this version use format v2. Older `.n100state` files are rejected; regenerate them from the original session input. Version 2 binds a snapshot to the local model artifacts and runtime configuration. Copying or replacing a weight file may require regenerating snapshots even if its bytes are unchanged. Loading validates the payload in temporary memory, which adds up to one payload-sized buffer during restore.
 
 ## Repository Layout
 

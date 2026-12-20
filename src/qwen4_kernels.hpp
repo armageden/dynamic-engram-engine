@@ -184,7 +184,7 @@ public:
 
     void wait_and_dequant_batch(float *out_emb_flat, int B) {
         if (!has_pending) return;
-        io->wait_batch();
+        io->wait_batch_checked();
         has_pending = false;
         const int total = std::min(B, pending_B) * n_heads;
         for (int i = 0; i < total; ++i) {

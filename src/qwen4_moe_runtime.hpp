@@ -1453,7 +1453,7 @@ struct Qwen4MoeRuntime {
                 double io_this = 0.0;
                 if (n_cold > 0) {
                     const double tw0 = now_ms();
-                    cold_io->wait_batch();
+                    cold_io->wait_batch_checked();
                     io_this = now_ms() - tw0;
                     const std::size_t dn_off = is_a28_layer
                         ? (Q35_EXPERT_A2_8L_GATE_BYTES + Q35_EXPERT_A2_8L_UP_BYTES)
@@ -2310,7 +2310,7 @@ struct Qwen4MoeRuntime {
                     cold_io->submit_batch(reqs);
                 }
                 const double tw0 = now_ms();
-                cold_io->wait_batch();
+                cold_io->wait_batch_checked();
                 io_this += (now_ms() - tw0);
 
                 A24LTile256Activation *loc_512 = thread_bact_512[0];
@@ -3046,7 +3046,7 @@ struct Qwen4MoeRuntime {
                     cold_io->submit_batch(reqs);
                 }
                 const double tw0 = now_ms();
-                cold_io->wait_batch();
+                cold_io->wait_batch_checked();
                 io_this += (now_ms() - tw0);
 
                 A24LTile256Activation *loc_512 = thread_bact_512[0];

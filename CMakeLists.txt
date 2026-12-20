@@ -39,3 +39,8 @@ target_link_libraries(exp5b_qsa_kv_splice PRIVATE OpenMP::OpenMP_CXX ${CMAKE_DL_
 
 enable_testing()
 add_test(NAME dynamic_engram_smoke COMMAND dynamic_engram_smoke_test)
+
+add_test(NAME dynamic_engram_check_failure COMMAND dynamic_engram_smoke_test --check-failure)
+set_tests_properties(dynamic_engram_check_failure PROPERTIES WILL_FAIL TRUE)
+add_test(NAME dynamic_engram_io_status COMMAND dynamic_engram_smoke_test --io-status)
+add_test(NAME dynamic_engram_snapshot_validation COMMAND dynamic_engram_smoke_test --snapshot-validation)

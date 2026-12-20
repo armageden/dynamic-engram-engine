@@ -42,8 +42,8 @@ class DeltaIoEngine {
 public:
     bool using_io_uring = false;
 
-    explicit DeltaIoEngine(int fd, int qd = 6) : fd_(fd), qd_(qd) {
-        if (init_io_uring(static_cast<unsigned>(qd * 2))) {
+    explicit DeltaIoEngine(int fd, int qd = 6, bool allow_io_uring = true) : fd_(fd), qd_(qd) {
+        if (allow_io_uring && init_io_uring(static_cast<unsigned>(qd * 2))) {
             using_io_uring = true;
         } else {
             using_io_uring = false;
@@ -56,7 +56,7 @@ public:
     }
 
     ~DeltaIoEngine() {
-        wait_batch();
+        (void) wait_batch();
         if (using_io_uring) {
             destroy_io_uring();
         } else {
@@ -78,7 +78,7 @@ public:
     // Wave 9.3: Zero-thread true-async io_uring fast path when reqs.size() <= sq_entries_
     // (eliminates per-layer/per-token std::thread clone() + join() overhead!).
     void submit_batch(const std::vector<IoReadReq> &reqs) {
-        wait_batch();
+        wait_batch_checked();
         if (reqs.empty()) return;
         if (using_io_uring) {
             if (reqs.size() <= sq_entries_) {
@@ -108,7 +108,7 @@ public:
                 uring_pending_ = reqs.size() - static_cast<std::size_t>(rem);
                 // Safety fallback if any tail SQE could not be submitted
                 for (std::size_t i = uring_pending_; i < reqs.size(); ++i) {
-                    read_fallback(reqs[i]);
+                    record_read_result(read_fallback(reqs[i]));
                 }
             } else {
                 uring_thread_ = std::thread([this, reqs]() { run_uring_batch(reqs); });
@@ -126,7 +126,7 @@ public:
         }
     }
 
-    void wait_batch() {
+    [[nodiscard]] bool wait_batch() {
         if (using_io_uring) {
             while (uring_pending_ > 0) {
                 unsigned head = *cq_head_;
@@ -153,6 +153,11 @@ public:
             std::unique_lock<std::mutex> lk(mu_);
             done_cv_.wait(lk, [this]() { return active_workers_ == 0; });
         }
+        return !batch_failed_.exchange(false, std::memory_order_relaxed);
+    }
+
+    void wait_batch_checked() {
+        if (!wait_batch()) throw std::runtime_error("NVMe read batch failed; refusing to use incomplete data");
     }
 
 private:
@@ -160,12 +165,12 @@ private:
     // dst is not aligned to the device's dma_alignment, typically 512 B on SATA/AHCI).
     // Without this check the caller silently consumes stale buffer contents.
     void check_cqe(const IoReadReq &r, int res) {
-        if (res < 0 || static_cast<std::size_t>(res) != r.bytes) read_fallback(r, res);
+        if (res < 0 || static_cast<std::size_t>(res) != r.bytes) record_read_result(read_fallback(r, res));
     }
 
     // Re-reads one request through a page-aligned bounce buffer, which satisfies O_DIRECT
     // alignment rules on any block device, then copies into the caller's buffer.
-    void read_fallback(const IoReadReq &r, int first_res = 0) {
+    bool read_fallback(const IoReadReq &r, int first_res = 0) {
         static std::atomic<bool> warned{false};
         if (!warned.exchange(true)) {
             std::fprintf(stderr,
@@ -181,7 +186,7 @@ private:
         void *bounce = nullptr;
         if (posix_memalign(&bounce, kPage, span) != 0 || bounce == nullptr) {
             std::fprintf(stderr, "[IO] ERROR: bounce buffer allocation failed (%zu B)\n", span);
-            return;
+            return false;
         }
         std::size_t done = 0;
         while (done < span) {
@@ -193,13 +198,17 @@ private:
         }
         const std::size_t avail = done > head_skip ? done - static_cast<std::size_t>(head_skip) : 0;
         const std::size_t ncopy = avail < r.bytes ? avail : r.bytes;
-        if (ncopy > 0) std::memcpy(r.dst_aligned, static_cast<char *>(bounce) + head_skip, ncopy);
+        if (ncopy == r.bytes) std::memcpy(r.dst_aligned, static_cast<char *>(bounce) + head_skip, ncopy);
         if (ncopy < r.bytes) {
-            std::memset(static_cast<char *>(r.dst_aligned) + ncopy, 0, r.bytes - ncopy);
-            std::fprintf(stderr, "[IO] ERROR: short read at off=%llu (%zu/%zu B), zero-filled\n",
+            std::fprintf(stderr, "[IO] ERROR: short read at off=%llu (%zu/%zu B); batch failed\n",
                          static_cast<unsigned long long>(r.file_offset), ncopy, r.bytes);
         }
         std::free(bounce);
+        return ncopy == r.bytes;
+    }
+
+    void record_read_result(bool ok) noexcept {
+        if (!ok) batch_failed_.store(true, std::memory_order_relaxed);
     }
 
     bool init_io_uring(unsigned entries) {
@@ -297,7 +306,7 @@ private:
                 if (idx >= n) break;
                 const auto &r = owned_reqs_[idx];
                 const ssize_t got = pread(fd_, r.dst_aligned, r.bytes, static_cast<off_t>(r.file_offset));
-                if (got < 0 || static_cast<std::size_t>(got) != r.bytes) read_fallback(r);
+                if (got < 0 || static_cast<std::size_t>(got) != r.bytes) record_read_result(read_fallback(r));
             }
             {
                 std::lock_guard<std::mutex> lk(mu_);
@@ -307,6 +316,7 @@ private:
         }
     }
 
+    std::atomic<bool> batch_failed_{false};
     int fd_ = -1;
     int qd_ = 6;
     // io_uring state

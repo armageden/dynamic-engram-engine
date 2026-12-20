@@ -49,6 +49,18 @@ struct UserEngramHeader {
 };
 static_assert(sizeof(UserEngramHeader) == USER_ENGRAM_SECTOR, "UserEngramHeader must be 4096 B");
 
+inline bool user_engram_payload_fits(const UserEngramHeader &hdr, uint64_t bytes) noexcept {
+    const uint64_t buckets = static_cast<uint64_t>(hdr.n_buckets) * USER_ENGRAM_SECTOR;
+    const uint64_t sam = static_cast<uint64_t>(hdr.n_sam_tokens) * sizeof(int32_t);
+    const auto fits = [bytes](uint64_t offset, uint64_t length) {
+        return offset <= bytes && length <= bytes - offset;
+    };
+    return hdr.buckets_file_off == USER_ENGRAM_SECTOR &&
+           fits(hdr.buckets_file_off, buckets) && fits(hdr.sam_file_off, sam) &&
+           hdr.sam_file_off >= hdr.buckets_file_off &&
+           buckets <= hdr.sam_file_off - hdr.buckets_file_off;
+}
+
 struct UserEngramBucket {
     uint64_t ngram_hash;       // 0 = empty slot
     float    surprise_weight;  // normalized [0.0 .. 1.0]
@@ -309,24 +321,24 @@ public:
             if (err_out) *err_out = "Invalid .engram_delta header: " + path;
             return false;
         }
-        const uint64_t bkt_end = hdr.buckets_file_off + static_cast<uint64_t>(hdr.n_buckets) * USER_ENGRAM_SECTOR;
-        const uint64_t sam_end = hdr.sam_file_off + static_cast<uint64_t>(hdr.n_sam_tokens) * sizeof(int32_t);
-        if (bkt_end > file_bytes || (hdr.n_sam_tokens > 0 && sam_end > file_bytes)) {
-            if (err_out) *err_out = "Truncated .engram_delta payload: " + path;
+        if (!user_engram_payload_fits(hdr, file_bytes)) {
+            if (err_out) *err_out = "Invalid .engram_delta payload bounds: " + path;
             return false;
         }
 
-        // Build compact L1 occupancy bitmap (reads only first 8 B of each 4 KiB bucket once at startup)
+        // Check each full bucket while building the occupancy bitmap, using one scratch page.
+        uint64_t checksum = 14695981039346656037ULL;
         occupancy_bits.assign((static_cast<std::size_t>(hdr.n_buckets) + 63ULL) / 64ULL, 0ULL);
+        f.seekg(static_cast<std::streamoff>(hdr.buckets_file_off));
+        UserEngramBucket bucket{};
         for (uint32_t b = 0; b < hdr.n_buckets; ++b) {
-            f.seekg(static_cast<std::streamoff>(hdr.buckets_file_off + static_cast<uint64_t>(b) * USER_ENGRAM_SECTOR));
-            uint64_t h = 0ULL;
-            if (!f.read(reinterpret_cast<char *>(&h), sizeof(h))) {
+            if (!f.read(reinterpret_cast<char *>(&bucket), sizeof(bucket))) {
                 close_reader();
-                if (err_out) *err_out = "Truncated .engram_delta bucket header: " + path;
+                if (err_out) *err_out = "Truncated .engram_delta bucket: " + path;
                 return false;
             }
-            if (h != 0ULL) occupancy_bits[b >> 6] |= (1ULL << (b & 63U));
+            checksum = fnv1a_update(checksum, &bucket, sizeof(bucket));
+            if (bucket.ngram_hash != 0ULL) occupancy_bits[b >> 6] |= (1ULL << (b & 63U));
         }
 
         if (hdr.n_sam_tokens > 0) {
@@ -338,6 +350,12 @@ public:
                 if (err_out) *err_out = "Truncated .engram_delta SAM token pool: " + path;
                 return false;
             }
+        }
+        checksum = fnv1a_update(checksum, sam_tokens.data(), sam_tokens.size() * sizeof(int32_t));
+        if (checksum != hdr.checksum_fnv1a) {
+            close_reader();
+            if (err_out) *err_out = "Invalid .engram_delta checksum: " + path;
+            return false;
         }
         f.close();
 
@@ -394,7 +412,7 @@ public:
             pending_tries_ = 0;
             return 0;
         }
-        io->wait_batch();
+        io->wait_batch_checked();
         has_pending_ = false;
         const float gate_cap = std::clamp(max_gate, 0.0f, 0.30f);
         int hits = 0;
@@ -476,6 +494,12 @@ inline bool append_live_note_to_engram_delta(
             if (err_out) *err_out = "Invalid existing .engram_delta header: " + path;
             return false;
         }
+        const auto bytes = std::filesystem::file_size(path, ec);
+        if (ec || hdr.n_buckets > (1U << 20) || hdr.n_sam_tokens > (1U << 24) ||
+            !user_engram_payload_fits(hdr, bytes)) {
+            if (err_out) *err_out = "Invalid existing .engram_delta payload bounds: " + path;
+            return false;
+        }
         buckets.resize(hdr.n_buckets);
         in.seekg(static_cast<std::streamoff>(hdr.buckets_file_off));
         in.read(reinterpret_cast<char *>(buckets.data()),
@@ -488,6 +512,13 @@ inline bool append_live_note_to_engram_delta(
         }
         if (!in) {
             if (err_out) *err_out = "Failed reading existing .engram_delta: " + path;
+            return false;
+        }
+        uint64_t existing_checksum = fnv1a_update(14695981039346656037ULL,
+            buckets.data(), buckets.size() * sizeof(UserEngramBucket));
+        existing_checksum = fnv1a_update(existing_checksum, sam_tokens.data(), sam_tokens.size() * sizeof(int32_t));
+        if (existing_checksum != hdr.checksum_fnv1a) {
+            if (err_out) *err_out = "Invalid existing .engram_delta checksum: " + path;
             return false;
         }
     } else {

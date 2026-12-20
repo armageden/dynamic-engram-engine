@@ -219,9 +219,10 @@ static bool load_document_text_file(const std::string &path, std::string &out,
     return extract_document_text(path, out, pdf_layout, err_out);
 }
 
-int main(int argc, char **argv) {
-    if (argc < 2) {
-        std::fprintf(stderr,
+int main(int argc, char **argv) try {
+    const bool help = argc > 1 && (std::strcmp(argv[1], "--help") == 0 || std::strcmp(argv[1], "-h") == 0);
+    if (argc < 2 || help) {
+        std::fprintf(help ? stdout : stderr,
             "Usage: %s <qwen4-core-00001.gguf> [options]\n"
             "  --engram <path>       Path to Qwen4 Engram GGUF (Q8_0/IQ4_NL, 0 B RAM via io_uring!)\n"
             "  --cache <path>        Path to Qwen4 HYBRID_25B / Tiered v2 SSD cache\n"
@@ -257,7 +258,7 @@ int main(int argc, char **argv) {
             "  --dflash-hook <0|1|2> Wave 10: Target hook mode (0=pre-attn mixed_x at l+1, 1=mean 4-HC, 2=stream 0)\n"
             "  --dflash-verify-b <N> Wave 11B: DFlash2 block verify width 2..8 (default: 4 on N100 for optimal ALU/DDR4 balance)\n"
             "  --load-state <name>   Wave 11A: Restore saved NVMe session snapshot (.n100state) at startup (<0.5 s!)\n"
-            "  --ingest <txt|pdf>    Dynamic User-Engram: Stream document in B=256 windows (O(1) RAM) into .engram_delta\n"
+            "  --ingest <txt|pdf>    Dynamic User-Engram: Ingest buffered document tokens in B=256 windows into .engram_delta\n"
             "  --precompile-qsa-kv   With --ingest: also precompile 10L QSA INT8 KV chunks into <name>.qsa_kv\n"
             "  --moe-sem-thresh <F>  2-phase MoE Router Fingerprinting fallback threshold (default: 0.34, 0=off)\n"
             "  --save-engram <path>  Output .engram_delta path for --ingest\n"
@@ -281,7 +282,7 @@ int main(int argc, char **argv) {
             "  --temp <F>            Sampling temperature (default: 0.00 prompt / 0.60 chat)\n"
             "  --repeat-penalty <F>  Assistant repetition penalty (default: 1.00 prompt / 1.08 chat)\n",
             argv[0]);
-        return 1;
+        return help ? 0 : 1;
     }
 
     const std::string model_path = argv[1];
@@ -2695,4 +2696,7 @@ int main(int argc, char **argv) {
                     rt.teal_sum_bot40_l2 * inv);
     }
     return 0;
+} catch (const std::exception &err) {
+    std::fprintf(stderr, "[ERROR] %s\n", err.what());
+    return EXIT_FAILURE;
 }

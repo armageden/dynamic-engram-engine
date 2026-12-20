@@ -82,6 +82,7 @@ public:
 
     DFlash2FileHeader hdr{};
     bool loaded = false;
+    int artifact_fd() const noexcept { return fd_; }
 
     int H = 2048, I = 6144, L = 5, NH = 16, NKV = 2, HD = 128;
     int SW = 2048, BS = 8, TAPS = 2, GSIZE = 16, NGROUPS = 128;
