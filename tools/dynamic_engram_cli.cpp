@@ -23,6 +23,7 @@
 #include <sstream>
 #include <string>
 #include <unistd.h>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -134,6 +135,16 @@ static double read_mem_available_mib() {
     return 0.0;
 }
 
+// --- Anti-loop / diagnostics knobs -------------------------------------------------
+// g_freq_penalty: count-based penalty (llama.cpp style). Unlike the binary presence
+// penalty, its cost grows with the number of occurrences, which is what actually
+// breaks fluent "helpfulness loops" where the wording varies but the words recur.
+static float g_freq_penalty = 0.0f;
+static std::vector<std::string> g_dbg_vocab;   // filled once from the GGUF tokenizer
+// g_dump_top_k: print the N best candidates (+ EOS rank) for every sampler call.
+static int g_dump_top_k = 0;
+static int32_t g_im_end_id_dbg = -1;
+
 static void build_top_kp_dist(
     const float *logits, int V, float temp, int top_k, float top_p,
     float repeat_penalty, float presence_penalty, const std::vector<int32_t> &recent_toks,
@@ -141,19 +152,20 @@ static void build_top_kp_dist(
     out_probs.clear();
     if (temp <= 1e-4f) temp = 1e-4f; // never divide by zero / negative temperature
     const bool use_pen = !recent_toks.empty() && (repeat_penalty > 1.0001f || presence_penalty > 1e-4f);
-    std::unordered_set<int32_t> seen;
+    std::unordered_map<int32_t, int> seen;
     if (use_pen) {
         seen.reserve(recent_toks.size() * 2);
-        for (int32_t rt : recent_toks) seen.insert(rt);
+        for (int32_t rt : recent_toks) seen[rt]++;
     }
     std::vector<std::pair<float, int32_t>> cand;
     cand.reserve(static_cast<std::size_t>(std::min(V, 256)));
     for (int i = 0; i < V; ++i) {
         float v = logits[i];
         if (v < -1e8f) continue;
-        if (use_pen && seen.count(i)) {
+        const auto it_pen = seen.find(i);
+        if (use_pen && it_pen != seen.end()) {
             if (repeat_penalty > 1.0001f) v = (v > 0.0f) ? (v / repeat_penalty) : (v * repeat_penalty);
-            v -= presence_penalty;
+            v -= presence_penalty + g_freq_penalty * static_cast<float>(it_pen->second);
         }
         cand.push_back({v, i});
     }
@@ -185,9 +197,42 @@ static float lookup_prob(const std::vector<std::pair<int32_t, float>> &dist, int
     return 0.0f;
 }
 
+// Prints the sampler's view of the distribution: the N best tokens plus the rank and
+// logit of EOS. This is the only way to tell a *sampling* loop from a *model-state* loop
+// (and to see whether the 1-bit lm_head sieve dropped EOS/`<|im_end|>` out of the
+// candidate set, which makes EOS literally unreachable at that step).
+static void dump_top_k_dbg(const float *logits, int V, const std::vector<int32_t> &recent_toks) {
+    const auto &vocab = g_dbg_vocab;
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve(static_cast<std::size_t>(V));
+    for (int i = 0; i < V; ++i) if (logits[i] > -1e8f) cand.push_back({logits[i], i});
+    const std::size_t n = std::min<std::size_t>(cand.size(), static_cast<std::size_t>(g_dump_top_k));
+    std::partial_sort(cand.begin(), cand.begin() + n, cand.end(),
+                      [](const auto &a, const auto &b) { return a.first > b.first; });
+    std::fprintf(stderr, "  [sampler] %zu live candidates of %d | EOS(%d) logit=",
+                 cand.size(), V, g_im_end_id_dbg);
+    if (g_im_end_id_dbg >= 0 && g_im_end_id_dbg < V) {
+        const float e = logits[g_im_end_id_dbg];
+        int rank = -1;
+        for (std::size_t i = 0; i < cand.size(); ++i) if (cand[i].second == g_im_end_id_dbg) { rank = static_cast<int>(i); break; }
+        if (e <= -1e8f) std::fprintf(stderr, "FILTERED OUT (unreachable this step)\n");
+        else std::fprintf(stderr, "%.3f rank=%d\n", e, rank + 1);
+    } else {
+        std::fprintf(stderr, "n/a\n");
+    }
+    for (std::size_t i = 0; i < n; ++i) {
+        const int32_t id = cand[i].second;
+        std::string txt = (id >= 0 && static_cast<std::size_t>(id) < vocab.size()) ? vocab[static_cast<std::size_t>(id)] : "?";
+        for (auto &ch : txt) if (ch == '\n') ch = '~'; else if (ch == ' ') ch = '_';
+        std::fprintf(stderr, "    #%-2zu %-8d logit=%8.3f  %s\n", i + 1, id, cand[i].first, txt.c_str());
+    }
+    (void) recent_toks;
+}
+
 static int32_t sample_token(
     const float *logits, int V, float temp, int top_k, float top_p,
     float repeat_penalty, float presence_penalty, const std::vector<int32_t> &recent_toks, std::mt19937 &rng) {
+    if (g_dump_top_k > 0) dump_top_k_dbg(logits, V, recent_toks);
     const bool use_pen = !recent_toks.empty() && (repeat_penalty > 1.0001f || presence_penalty > 1e-4f);
     if (temp <= 1e-4f && !use_pen) {
         int32_t best = 0; float bv = logits[0];
@@ -195,16 +240,17 @@ static int32_t sample_token(
         return best;
     }
     if (temp <= 1e-4f) {
-        std::unordered_set<int32_t> seen;
+        std::unordered_map<int32_t, int> seen;
         seen.reserve(recent_toks.size() * 2);
-        for (int32_t rt : recent_toks) seen.insert(rt);
+        for (int32_t rt : recent_toks) seen[rt]++;
         int32_t best = 0; float bv = -1e30f;
         for (int i = 0; i < V; ++i) {
             float v = logits[i];
             if (v < -1e8f) continue;
-            if (seen.count(i)) {
+            const auto it_pen = seen.find(i);
+            if (it_pen != seen.end()) {
                 if (repeat_penalty > 1.0001f) v = (v > 0.0f) ? (v / repeat_penalty) : (v * repeat_penalty);
-                v -= presence_penalty;
+                v -= presence_penalty + g_freq_penalty * static_cast<float>(it_pen->second);
             }
             if (v > bv) { bv = v; best = i; }
         }
@@ -281,6 +327,9 @@ int main(int argc, char **argv) try {
             "  --gen <N>             Max generated tokens (default: 256, or 512 in --chat)\n"
             "  --max-seq <N>         Max context length (default: 2048)\n"
             "  --temp <F>            Sampling temperature (default: 0.00 prompt / 0.60 chat)\n"
+            "  --frequency-penalty <F>  Count-based penalty, llama.cpp style (default 0.0; 0.3-0.6 tames repetition loops)\n"
+            "  --sieve-k <N>         Exact lm_head candidates after the 1-bit sieve (default 1024; use 250000 to disable truncation)\n"
+            "  --dump-top-k <N>      Print the sampler's top-N candidates + EOS rank every step (debug)\n"
             "  --repeat-penalty <F>  Assistant repetition penalty (default: 1.00 prompt / 1.08 chat)\n",
             argv[0]);
         return help ? 0 : 1;
@@ -320,6 +369,7 @@ int main(int argc, char **argv) try {
     int mtp_pos_off = 0, mtp_cap_exps = 256;
     float mtp_conf_thresh = 0.55f, mtp_k2_conf = 0.90f;
     bool gen_set = false, temp_set = false, rp_set = false, pres_set = false, think_budget_set = false;
+    int sieve_k_arg = 0;
     int hot_experts = 144, threads = 3, max_gen = 256, max_seq = 2048, think_budget = 0, ue_think_budget = 48;
     float temp = 0.0f, repeat_penalty = 1.0f, presence_penalty = 0.0f;
 
@@ -390,6 +440,9 @@ int main(int argc, char **argv) try {
         else if (a == "--gen" && i + 1 < argc)            { max_gen = std::atoi(argv[++i]); gen_set = true; }
         else if (a == "--max-seq" && i + 1 < argc)        max_seq = std::atoi(argv[++i]);
         else if (a == "--temp" && i + 1 < argc)           { temp = static_cast<float>(std::atof(argv[++i])); temp_set = true; }
+        else if (a == "--sieve-k" && i + 1 < argc)        sieve_k_arg = std::max(64, std::atoi(argv[++i]));
+        else if (a == "--frequency-penalty" && i + 1 < argc) g_freq_penalty = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.0f, 3.0f);
+        else if (a == "--dump-top-k" && i + 1 < argc)     g_dump_top_k = std::clamp(std::atoi(argv[++i]), 0, 50);
         else if (a == "--repeat-penalty" && i + 1 < argc) { repeat_penalty = std::clamp(static_cast<float>(std::atof(argv[++i])), 0.5f, 4.0f); rp_set = true; }
         else if (a == "--presence-penalty" && i + 1 < argc) { presence_penalty = static_cast<float>(std::atof(argv[++i])); pres_set = true; }
     }
@@ -448,6 +501,7 @@ int main(int argc, char **argv) try {
     rt.use_fr_spec_draft = use_fr_spec_draft;
     rt.dflash_hook_mode = dflash_hook_mode;
     rt.moe_top_p = moe_top_p;
+    if (sieve_k_arg > 0) rt.sieve_k_cand = sieve_k_arg;
     rt.moe_min_k = moe_min_k;
     rt.moe_spec_budget = moe_spec_budget;
     rt.engram_prune = engram_prune;
@@ -829,6 +883,8 @@ int main(int argc, char **argv) try {
 
     std::signal(SIGUSR1, handle_sigusr1);
     const int32_t im_end_id = gguf.token_to_id.count("<|im_end|>") ? gguf.token_to_id.at("<|im_end|>") : gguf.eos_id;
+    g_im_end_id_dbg = im_end_id;
+    if (g_dump_top_k > 0) g_dbg_vocab = gguf.vocab;
     const int32_t think_end_id = gguf.token_to_id.count("</think>") ? gguf.token_to_id.at("</think>") : -1;
     std::mt19937 rng(42);
 
@@ -2580,7 +2636,15 @@ int main(int argc, char **argv) try {
                     continue;
                 }
                 temp = std::clamp(static_cast<float>(std::atof(line.c_str() + 6)), 0.0f, 2.0f);
-                if (!no_think) presence_penalty = (temp <= 1e-4f) ? 0.0f : (temp < 0.4f ? 0.15f : 0.50f);
+                // The presence penalty is derived from the temperature; it must not depend on
+                // the thinking mode (the old `if (!no_think)` guard silently left a stale value
+                // in --no-think mode, which is the default preset).
+                presence_penalty = (temp <= 1e-4f) ? 0.0f : (temp < 0.4f ? 0.15f : 0.50f);
+                if (temp < 0.4f && g_freq_penalty <= 0.0f) {
+                    std::fprintf(stderr, "%s  [hint] T=%.2f makes the distribution almost greedy; "
+                                 "add --frequency-penalty 0.4 (or raise rp) to avoid repetition loops.%s\n",
+                                 pal.warn, temp, pal.rst);
+                }
                 std::printf("%s[T=%.2f, rp=%.2f, presence=%.2f]%s\n", C_DIM, temp, repeat_penalty, presence_penalty, C_RST);
                 continue;
             }
